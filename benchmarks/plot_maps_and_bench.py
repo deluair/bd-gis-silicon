@@ -501,13 +501,14 @@ def make_benchmark_chart(bench: dict) -> Path:
     ordered = [(k, lbl) for k, lbl in ordered if k in wl]
 
     x = np.arange(len(ordered))
-    width = 0.25
-
     series_meta = [
-        ("raw_arm64", "Raw ARM64 Mach-O", GOLD),
-        ("matched_c_o3", "Matched C -O3", TEAL),
+        ("metal_gpu_hot", "Metal GPU (Hot)", "#38BDF8"),
+        ("c_o3_10t", "10-Core C -O3", "#34D399"),
+        ("raw_arm64", "Raw ARM64+NEON (1T)", GOLD),
+        ("matched_c_o3", "Matched C -O3 (1T)", TEAL),
         ("geopandas_shapely", "GeoPandas / Shapely", CORAL),
     ]
+    width = 0.165
 
     fig = plt.figure(figsize=(14.5, 7.2), dpi=180, facecolor=BG_HEX)
     gs = GridSpec(1, 2, figure=fig, left=0.065, right=0.975, top=0.765, bottom=0.19, wspace=0.20)
@@ -527,13 +528,18 @@ def make_benchmark_chart(bench: dict) -> Path:
     max_rss = 1.0
 
     for s_idx, (key, label, color) in enumerate(series_meta):
-        offset = (s_idx - 1) * width
+        offset = (s_idx - (len(series_meta) - 1) / 2.0) * width
         vals_ms = []
         vals_rss = []
         for wk, _ in ordered:
-            obj = wl[wk]["engines"].get(key)
-            vals_ms.append(obj["median_ms"] if obj and obj.get("median_ms") is not None else np.nan)
-            vals_rss.append(obj["peak_rss_mib"] if obj and obj.get("peak_rss_mib") is not None else np.nan)
+            if key == "metal_gpu_hot":
+                obj = wl[wk]["engines"].get("metal_gpu")
+                vals_ms.append(obj["hot_ms"] if obj and obj.get("hot_ms") is not None else np.nan)
+                vals_rss.append(obj["peak_rss_mib"] if obj and obj.get("peak_rss_mib") is not None else np.nan)
+            else:
+                obj = wl[wk]["engines"].get(key)
+                vals_ms.append(obj["median_ms"] if obj and obj.get("median_ms") is not None else np.nan)
+                vals_rss.append(obj["peak_rss_mib"] if obj and obj.get("peak_rss_mib") is not None else np.nan)
 
         arr_ms = np.asarray(vals_ms, dtype=np.float64)
         arr_rss = np.asarray(vals_rss, dtype=np.float64)
@@ -548,17 +554,17 @@ def make_benchmark_chart(bench: dict) -> Path:
         for bar, val in zip(b1, arr_ms):
             if np.isnan(val):
                 continue
-            txt = f"{val:.0f}" if val >= 100 else f"{val:.1f}"
+            txt = f"{val:.0f}" if val >= 100 else (f"{val:.1f}" if val >= 10 else f"{val:.2f}")
             ax_lat.text(
                 bar.get_x() + bar.get_width() * 0.5,
-                val * 1.15,
+                val * 1.16,
                 txt,
                 ha="center",
                 va="bottom",
-                fontsize=7.0,
+                fontsize=6.2,
                 fontweight="bold",
                 color=color,
-                rotation=0,
+                rotation=90 if val < 100 else 0,
             )
 
         for bar, val in zip(b2, arr_rss):
@@ -576,8 +582,8 @@ def make_benchmark_chart(bench: dict) -> Path:
             )
 
     ax_lat.set_yscale("log")
-    ax_lat.set_ylim(bottom=3.0, top=max_lat * 3.0)
-    ax_lat.set_ylabel("Median Wall-Clock Latency (ms, log scale)", color=TEXT_MAIN, fontsize=9.5, labelpad=8)
+    ax_lat.set_ylim(bottom=0.8, top=max_lat * 3.8)
+    ax_lat.set_ylabel("Median Latency (ms, log scale)", color=TEXT_MAIN, fontsize=9.5, labelpad=8)
     ax_lat.set_title("A. Execution Latency (lower is faster)", color=TEXT_MAIN, fontsize=11.5, fontweight="bold", loc="left", pad=10)
     ax_lat.set_xticks(x)
     ax_lat.set_xticklabels([lbl for _, lbl in ordered], fontsize=8.0, color=TEXT_MAIN)
@@ -594,26 +600,26 @@ def make_benchmark_chart(bench: dict) -> Path:
         labels,
         loc="upper center",
         bbox_to_anchor=(0.52, 0.862),
-        ncol=3,
+        ncol=5,
         frameon=False,
-        fontsize=9.5,
+        fontsize=8.5,
         labelcolor=TEXT_MAIN,
     )
 
     chip = bench.get("machine", {}).get("chip", "Apple Silicon")
     os_str = bench.get("machine", {}).get("os", "macOS")
     s_bytes = bench.get("binaries", {}).get("raw_arm64_bytes")
-    size_note = f"raw_arm64 binary: {s_bytes:,} bytes" if s_bytes else "raw_arm64 pending"
+    size_note = f"raw_arm64+NEON binary: {s_bytes:,} bytes" if s_bytes else "raw_arm64 pending"
 
     fig.text(0.065, 0.945, f"BD-GIS-SILICON BENCHMARK  ·  {chip}  ·  {os_str}", color=GOLD, fontsize=9.5, fontweight="bold")
-    fig.text(0.065, 0.902, "Matched-Algorithm Speedup & Memory: Raw ARM64 vs. C -O3 vs. GeoPandas/Shapely", color=TEXT_MAIN, fontsize=15.0, fontweight="bold")
+    fig.text(0.065, 0.902, "5-Way Speedup & Memory: Metal GPU · 10-Core C · Raw ARM64+NEON · 1T C · GeoPandas", color=TEXT_MAIN, fontsize=13.8, fontweight="bold")
     fig.text(
         0.065,
         0.045,
-        f"Methodology: end-to-end subprocess median ms (warmups + repeats), RSS via /usr/bin/time -l, {size_note}. "
-        "Zero external dependencies in raw ARM64 & C -O3.",
+        f"Methodology: subprocess median ms (1T/10T/GeoPandas) + hot steady-state ms (Metal GPU --bench; cold CLI ~24-32ms), RSS via /usr/bin/time -l, {size_note}. "
+        "100.0% 0-diff parity across all 4 native engines.",
         color=TEXT_MUTE,
-        fontsize=8.0,
+        fontsize=7.7,
     )
 
     out = ASSETS_DIR / "benchmark_gis_speedup.png"

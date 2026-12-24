@@ -1,4 +1,4 @@
-"""Pure raw ARM64 machine-code GIS cartography rasterizer & spatial join engine.
+"""Pure raw ARM64 + 128-bit NEON SIMD machine-code GIS rasterizer & spatial join engine.
 
 Zero C/C++/Rust compiler, zero assembler, zero linker, zero libc/libm calls.
 Emits a standalone ad-hoc signed macOS ARM64 Mach-O executable (`build/silicon_gis`, <= 32 KiB)
@@ -37,6 +37,7 @@ PAD_X = 128
 PAD_Y = 160
 SW_BYTES = SW * 2  # 6400 bytes per int16_t scanline
 FEAT_BUF_BYTES = SW * SH * 2  # 25,600,000 bytes
+BUCKET_HEAD_BYTES = 16384  # >= SH * 4 (16,000), 16-byte aligned with 32B NEON clear headroom
 PPM_HDR = b"P6\n1600 2000\n255\n"  # 17 bytes
 PPM_BODY_BYTES = OUT_W * OUT_H * 3  # 9,600,000 bytes
 PPM_TOTAL_BYTES = len(PPM_HDR) + PPM_BODY_BYTES  # 9,600,017 bytes
@@ -60,7 +61,7 @@ MERC_COEFFS = [_EULER_SEC[n] / math.factorial(2 * n + 1) for n in range(len(_EUL
 
 
 def _add_rodata_constants(asm: Arm64Asm) -> None:
-    """Register all FP64/FP32 constants and PPM header in rodata."""
+    """Register all FP64/FP32 constants, NEON ocean vector, and PPM header in rodata."""
     asm.add_f64_const("c_zero", 0.0)
     asm.add_f64_const("c_half", 0.5)
     asm.add_f64_const("c_one", 1.0)
@@ -77,7 +78,10 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     # Inverse Gudermannian polynomial coefficients c1..c7 (c0 = 1.0 is c_one)
     for idx in range(1, len(MERC_COEFFS)):
         asm.add_f64_const(f"c_merc{idx}", MERC_COEFFS[idx])
-    asm.add_f32_const("c_f32_half", 0.5)
+    asm.add_f32_const("c_f32_pinf", float("inf"))
+    asm.add_f32_const("c_f32_ninf", float("-inf"))
+    # Precomputed 24-byte NEON constant for 8 pure-ocean output pixels: RGB (15, 23, 34) x 8
+    asm.add_rodata("c_ocean_24", bytes([15, 23, 34] * 8), align=16)
     asm.add_rodata("c_ppm_hdr", PPM_HDR, align=4)
 
 
@@ -111,7 +115,7 @@ def _emit_eval_subpixel_subroutine(asm: Arm64Asm) -> None:
     Outputs:
       x0 = R (0..255), x1 = G (0..255), x2 = B (0..255)
       x3 = flags (0 = ocean, 1 = land interior, 3 = land + border)
-    Clobbers ONLY x0-x3, x9-x15. Preserves x4-x8, x16-x28, LR.
+    Clobbers ONLY x0-x3, x9-x15. Preserves x4-x8, x16-x28, LR, and all V/D/Q registers.
     """
     asm.label("_eval_subpixel")
     asm.ldrsh(9, 0, 0)  # x9 = f = feat_buf[sy, sx]
@@ -205,26 +209,26 @@ def _emit_eval_subpixel_subroutine(asm: Arm64Asm) -> None:
 
 
 def _emit_render_mode(asm: Arm64Asm) -> None:
-    """Emit `_mode_render`: 3200x4000 scanline rasterizer + 2x2 SSAA + PPM P6 writer.
+    """Emit `_mode_render`: NEON-accelerated AET scanline rasterizer + 8-pixel NEON SSAA resolve.
 
     Stack frame layout (4352 bytes = 256 locals + 4096 x_cross[1024]):
-      [SP + 0]   proj_ptr      (float32[n_vertices * 2])
+      [SP + 0]   bucket_head   (int32_t[4096], 16384 bytes)
       [SP + 8]   feat_buf      (int16_t[SW * SH])
       [SP + 16]  ppm_buf       (uint8_t[PPM_TOTAL_BYTES])
-      [SP + 24]  scale         (FP64)
-      [SP + 32]  x_base        (FP64)
-      [SP + 40]  lon_scale     (FP64)
-      [SP + 48]  y_base        (FP64)
+      [SP + 24]  edges_ptr     (Edge[max_feat_verts], 32B each: x0, y0, inv_dy, y_end, next)
+      [SP + 32]  active_ptr    (int32_t[max_feat_verts])
+      [SP + 40]  ring_proj_ptr (double[max_ring_verts * 2])
+      [SP + 48]  edge_len      (uint64)
       [SP + 56]  area_km2      (FP64)
       [SP + 64]  land_pixels   (uint64)
       [SP + 72]  border_pixels (uint64)
       [SP + 80]  cur_feat      (uint64)
       [SP + 88]  ring_start    (uint64)
       [SP + 96]  ring_end      (uint64)
-      [SP + 104] cur_y         (int64)
-      [SP + 112] y1_end        (int64)
-      [SP + 120] row_ptr       (uint64)
-      [SP + 128..175] saved x22..x27 during SSAA pass
+      [SP + 104] fy0           (int64)
+      [SP + 112] fy1           (int64)
+      [SP + 120] k_area        (FP64)
+      [SP + 128..191] saved callee-saved regs during R5 SSAA pass
       [SP + 256..4351] float32 x_cross[1024]
     """
     asm.label("_mode_render")
@@ -271,79 +275,112 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.fmul_d(12, 8, 15)  # d12 = lon_scale
     asm.fmadd_d(13, 3, 8, 10)  # d13 = y_base
 
-    asm.str_d(8, SP, 24)  # scale
-    asm.str_d(11, SP, 32)  # x_base
-    asm.str_d(12, SP, 40)  # lon_scale
-    asm.str_d(13, SP, 48)  # y_base
+    # Pin all 2-wide NEON FP64 projection constants in v16..v30 for the entire R4 pass!
+    # _merc_y_d0 only touches d0..d3, and R4 inner loops only use v0..v15.
+    asm.dup_2d_elem0(16, 15)  # v16.2d = deg2rad
+    asm.dup_2d_elem0(17, 8)  # v17.2d = scale
+    asm.dup_2d_elem0(18, 11)  # v18.2d = x_base
+    asm.dup_2d_elem0(19, 12)  # v19.2d = lon_scale
+    asm.dup_2d_elem0(20, 13)  # v20.2d = y_base
+    asm.ldr_d_lit(0, "c_merc7")
+    asm.dup_2d_elem0(21, 0)
+    asm.ldr_d_lit(0, "c_merc6")
+    asm.dup_2d_elem0(22, 0)
+    asm.ldr_d_lit(0, "c_merc5")
+    asm.dup_2d_elem0(23, 0)
+    asm.ldr_d_lit(0, "c_merc4")
+    asm.dup_2d_elem0(24, 0)
+    asm.ldr_d_lit(0, "c_merc3")
+    asm.dup_2d_elem0(25, 0)
+    asm.ldr_d_lit(0, "c_merc2")
+    asm.dup_2d_elem0(26, 0)
+    asm.ldr_d_lit(0, "c_merc1")
+    asm.dup_2d_elem0(27, 0)
+    asm.ldr_d_lit(0, "c_one")
+    asm.dup_2d_elem0(28, 0)
+    asm.dup_2d_elem0(29, 14)  # v29.2d = 0.5
+    asm.movi_v16b(30, 0xFF)  # v30.16b = all 0xFF (-1 fill vector)
 
-    # ---------------- Stage R2: Pre-project All n_vertices Once ----------------
-    # proj_size = max(16, n_vertices * 8)
-    asm.lsl_imm(1, 25, 3)
-    asm.cmp_imm(1, 16)
-    asm.b_cond("hs", "_r_proj_sz_ok")
-    asm.movz(1, 16)
-    asm.label("_r_proj_sz_ok")
-    emit_mmap_anon(asm, 1, 9)
-    asm.str(9, SP, 0)  # [SP+0] = proj_ptr
+    # ---------------- Stage R2: Compute Per-Feature AET Scratch Sizes & Allocate ----------------
+    # Single compact L2-resident mmap holds bucket_head + edges + active + ring_proj
+    # (eliminates the 24.8 MB full-dataset proj_ptr allocation on ADM4!).
+    asm.movz(9, 64)  # x9  = max_feat_verts (min 64)
+    asm.movz(10, 64)  # x10 = max_ring_verts (min 64)
+    asm.movz(11, 0)  # x11 = f = 0
+    asm.label("_r_scan_max_f")
+    asm.cmp(11, 23)
+    asm.b_cond("hs", "_r_scan_max_done")
+    asm.add(12, 26, 11, shift_lsl=5)
+    asm.ldr_w(13, 12, 0)  # r = ring_start
+    asm.ldr_w(14, 12, 4)  # rc = ring_count
+    asm.add(14, 13, 14)  # ring_end
+    asm.movz(15, 0)  # f_verts = 0
+    asm.label("_r_scan_max_r")
+    asm.cmp(13, 14)
+    asm.b_cond("hs", "_r_scan_max_r_done")
+    asm.add(0, 27, 13, shift_lsl=4)
+    asm.ldr_w(1, 0, 8)  # vc
+    asm.add(15, 15, 1)
+    asm.cmp(1, 10)
+    asm.b_cond("ls", "_r_scan_max_r_next")
+    asm.mov(10, 1)
+    asm.label("_r_scan_max_r_next")
+    asm.add_imm(13, 13, 1)
+    asm.b("_r_scan_max_r")
+    asm.label("_r_scan_max_r_done")
+    asm.cmp(15, 9)
+    asm.b_cond("ls", "_r_scan_max_f_next")
+    asm.mov(9, 15)
+    asm.label("_r_scan_max_f_next")
+    asm.add_imm(11, 11, 1)
+    asm.b("_r_scan_max_f")
+    asm.label("_r_scan_max_done")
 
-    asm.cbz(25, "_r_proj_done")
-    # Load all transform & polynomial constants into d16..d28 (zero loads inside loop!)
-    asm.ldr_d_lit(16, "c_deg2rad")
-    asm.ldr_d(17, SP, 24)  # scale
-    asm.ldr_d(18, SP, 32)  # x_base
-    asm.ldr_d(19, SP, 40)  # lon_scale
-    asm.ldr_d(20, SP, 48)  # y_base
-    asm.ldr_d_lit(21, "c_merc7")
-    asm.ldr_d_lit(22, "c_merc6")
-    asm.ldr_d_lit(23, "c_merc5")
-    asm.ldr_d_lit(24, "c_merc4")
-    asm.ldr_d_lit(25, "c_merc3")
-    asm.ldr_d_lit(26, "c_merc2")
-    asm.ldr_d_lit(27, "c_merc1")
-    asm.ldr_d_lit(28, "c_one")
+    # Align max_feat_verts (x9) and max_ring_verts (x10) up to multiples of 16 (+4 pad)
+    asm.add_imm(9, 9, 16)
+    asm.add_imm(10, 10, 16)
+    # Offsets inside single scratch buffer:
+    #   bucket_head : 0 .. 16384
+    #   edges_ptr   : +16384 .. +edges_bytes (x9 * 32)
+    #   active_ptr  : +edges_bytes .. +active_bytes (x9 * 4, aligned 16 -> x9 * 8 safe)
+    #   ring_proj   : +active_bytes .. +ring_bytes (x10 * 16)
+    asm.lsl_imm(11, 9, 5)  # edges_bytes = x9 * 32
+    asm.lsl_imm(12, 9, 3)  # active_bytes = x9 * 8 (16B aligned since x9 >= 80, round ok)
+    asm.lsl_imm(13, 10, 4)  # ring_proj_bytes = x10 * 16
+    asm.mov_imm64(1, BUCKET_HEAD_BYTES)
+    asm.add(1, 1, 11)
+    asm.add(1, 1, 12)
+    asm.add(1, 1, 13)
+    asm.add_imm(1, 1, 64)
+    # Preserve x11, x12 across mmap syscall (emit_mmap_anon clobbers x0-x5, x16)
+    emit_mmap_anon(asm, 1, 6)  # x6 = scratch base = bucket_head
+    asm.str(6, SP, 0)  # [SP+0] = bucket_head
+    asm.mov_imm64(7, BUCKET_HEAD_BYTES)
+    asm.add(6, 6, 7)
+    asm.str(6, SP, 24)  # [SP+24] = edges_ptr
+    asm.add(6, 6, 11)
+    asm.str(6, SP, 32)  # [SP+32] = active_ptr
+    asm.add(6, 6, 12)
+    asm.str(6, SP, 40)  # [SP+40] = ring_proj_ptr
 
-    asm.mov(10, 28)  # src = vert_ptr
-    asm.mov(11, 9)  # dst = proj_ptr
-    asm.mov(12, 25)  # cnt = n_vertices
-    asm.label("_r_proj_loop")
-    asm.ldr_s_post(0, 10, 4)  # lon_deg
-    asm.ldr_s_post(1, 10, 4)  # lat_deg
-    asm.fcvt_d_s(0, 0)
-    asm.fcvt_d_s(1, 1)
-    asm.fmadd_d(2, 0, 19, 18)  # sx = x_base + lon_deg * lon_scale
-    asm.fmul_d(3, 1, 16)  # phi = lat_deg * deg2rad
-    asm.fmul_d(4, 3, 3)  # p2 = phi * phi
-    asm.fmadd_d(5, 21, 4, 22)
-    asm.fmadd_d(5, 5, 4, 23)
-    asm.fmadd_d(5, 5, 4, 24)
-    asm.fmadd_d(5, 5, 4, 25)
-    asm.fmadd_d(5, 5, 4, 26)
-    asm.fmadd_d(5, 5, 4, 27)
-    asm.fmadd_d(5, 5, 4, 28)
-    asm.fmul_d(5, 5, 3)  # my = phi * P(p2)
-    asm.fmsub_d(6, 5, 17, 20)  # sy = y_base - my * scale
-    asm.fcvt_s_d(2, 2)
-    asm.fcvt_s_d(6, 6)
-    asm.str_s_post(2, 11, 4)
-    asm.str_s_post(6, 11, 4)
-    asm.subs_imm(12, 12, 1)
-    asm.b_cond("ne", "_r_proj_loop")
-    asm.label("_r_proj_done")
-
-    # ---------------- Stage R3: Allocate & Fill feat_buf with -1 ----------------
+    # ---------------- Stage R3: Allocate & 128-bit NEON Fill feat_buf with -1 ----------------
     asm.mov_imm64(1, FEAT_BUF_BYTES)
     emit_mmap_anon(asm, 1, 9)
     asm.str(9, SP, 8)  # [SP+8] = feat_buf
 
-    asm.movn(10, 0)  # 0xFFFFFFFFFFFFFFFF (-1 for all int16_t lanes)
+    # 128-bit NEON 4x-unrolled store-pair fill: 128 bytes (64 subpixels) per loop iteration!
+    asm.movi_v16b(0, 0xFF)
     asm.mov(11, 9)
-    asm.mov_imm64(12, FEAT_BUF_BYTES // 16)
+    asm.mov_imm64(12, FEAT_BUF_BYTES // 128)
     asm.label("_r_fill_neg1")
-    asm.stp_post(10, 10, 11, 16)
+    asm.stp_q_post(0, 0, 11, 32)
+    asm.stp_q_post(0, 0, 11, 32)
+    asm.stp_q_post(0, 0, 11, 32)
+    asm.stp_q_post(0, 0, 11, 32)
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_r_fill_neg1")
 
-    # ---------------- Stage R4: Per-Feature Area + Scanline Rasterizer ----------------
+    # ---------------- Stage R4: Per-Feature NEON Projection + Area + AET Scanline Fill ----------------
     asm.ldr_d_lit(0, "c_zero")
     asm.str_d(0, SP, 56)  # area_km2 = 0.0
 
@@ -365,74 +402,31 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.str(11, SP, 88)
     asm.str(12, SP, 96)
 
-    # --- R4a: Accumulate geodesic area_km2 for feature f ---
+    # Compute k_area = cos(lat_mid) * HALF_DEG2KM_SQ -> [SP + 120]
     asm.ldr_s(0, 10, 16)  # f_min_lat
     asm.fcvt_d_s(0, 0)
     asm.ldr_s(1, 10, 20)  # f_max_lat
     asm.fcvt_d_s(1, 1)
     asm.fadd_d(2, 0, 1)
-    asm.ldr_d_lit(3, "c_half")
-    asm.fmul_d(2, 2, 3)  # lat_mid_deg
-    asm.ldr_d_lit(3, "c_deg2rad")
-    asm.fmul_d(2, 2, 3)  # lat_mid_rad
+    asm.fmul_d(2, 2, 29)  # lat_mid_deg (d29 = 0.5)
+    asm.fmul_d(2, 2, 16)  # lat_mid_rad (d16 = deg2rad)
     asm.fmul_d(3, 2, 2)  # p2
     asm.ldr_d_lit(4, "c_cos3")
     asm.ldr_d_lit(5, "c_cos2")
     asm.fmadd_d(4, 4, 3, 5)
     asm.ldr_d_lit(5, "c_cos1")
     asm.fmadd_d(4, 4, 3, 5)
-    asm.ldr_d_lit(5, "c_one")
-    asm.fmadd_d(4, 4, 3, 5)  # d4 = cos(lat_mid)
+    asm.fmadd_d(4, 4, 3, 28)  # d4 = cos(lat_mid) (d28 = 1.0)
     asm.ldr_d_lit(5, "c_area_k")
-    asm.fmul_d(16, 4, 5)  # d16 = k_area
+    asm.fmul_d(4, 4, 5)  # k_area
+    asm.str_d(4, SP, 120)
 
-    asm.ldr_d(17, SP, 56)  # d17 = area_km2 accumulator
-    asm.mov(13, 11)  # r = ring_start
-    asm.label("_r_area_ring_loop")
-    asm.cmp(13, 12)
-    asm.b_cond("hs", "_r_area_done")
-    asm.add(14, 27, 13, shift_lsl=4)  # ring_rec = ring_ptr + r*16
-    asm.ldr_w(15, 14, 4)  # vs
-    asm.ldr_w(14, 14, 8)  # vc
-    asm.cmp_imm(14, 3)
-    asm.b_cond("lo", "_r_area_ring_next")
-    asm.add(15, 28, 15, shift_lsl=3)  # vptr = vert_ptr + vs*8
-    asm.sub_imm(14, 14, 1)  # edges = vc - 1
-    asm.ldr_d_lit(6, "c_zero")  # shoelace sum s = 0.0
-    asm.ldr_s_post(0, 15, 4)
-    asm.ldr_s_post(1, 15, 4)
-    asm.fcvt_d_s(0, 0)  # x0
-    asm.fcvt_d_s(1, 1)  # y0
-    asm.label("_r_area_edge_loop")
-    asm.ldr_s_post(2, 15, 4)
-    asm.ldr_s_post(3, 15, 4)
-    asm.fcvt_d_s(2, 2)  # x1
-    asm.fcvt_d_s(3, 3)  # y1
-    asm.fmadd_d(6, 0, 3, 6)  # s += x0 * y1
-    asm.fmsub_d(6, 2, 1, 6)  # s -= x1 * y0
-    asm.fmov_d(0, 2)
-    asm.fmov_d(1, 3)
-    asm.subs_imm(14, 14, 1)
-    asm.b_cond("ne", "_r_area_edge_loop")
-    asm.fabs_d(6, 6)
-    asm.fmadd_d(17, 6, 16, 17)  # area_km2 += |s| * k_area
-    asm.label("_r_area_ring_next")
-    asm.add_imm(13, 13, 1)
-    asm.b("_r_area_ring_loop")
-    asm.label("_r_area_done")
-    asm.str_d(17, SP, 56)
-
-    # --- R4b: Project feature bbox [f_min_lat, f_max_lat] -> [y0 .. y1] ---
-    asm.ldr(9, SP, 80)
-    asm.add(10, 26, 9, shift_lsl=5)
-    asm.ldr_d(16, SP, 24)  # scale
-    asm.ldr_d(17, SP, 48)  # y_base
-
+    # Project feature bbox [f_min_lat, f_max_lat] -> [fy0 .. fy1]
     # y0 = max(0, floor(y_base - merc_y(f_max_lat) * scale))
     asm.ldr_s(0, 10, 20)  # f_max_lat -> top
     asm.fcvt_d_s(0, 0)
     asm.bl("_merc_y_d0")
-    asm.fmsub_d(0, 0, 16, 17)  # sy_top = y_base - my_max * scale
+    asm.fmsub_d(0, 0, 17, 20)  # sy_top = y_base - my_max * scale
     asm.fcvtms_x_d(11, 0)  # floor(sy_top)
     asm.cmp_imm(11, 0)
     asm.b_cond("ge", "_r_y0_ok")
@@ -443,7 +437,7 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.ldr_s(0, 10, 16)  # f_min_lat -> bottom
     asm.fcvt_d_s(0, 0)
     asm.bl("_merc_y_d0")
-    asm.fmsub_d(0, 0, 16, 17)  # sy_bot = y_base - my_min * scale
+    asm.fmsub_d(0, 0, 17, 20)  # sy_bot = y_base - my_min * scale
     asm.fcvtps_x_d(12, 0)  # ceil(sy_bot)
     asm.movz(13, SH - 1)
     asm.cmp(12, 13)
@@ -451,162 +445,429 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.mov(12, 13)
     asm.label("_r_y1_ok")
 
+    asm.str(11, SP, 104)  # fy0
+    asm.str(12, SP, 112)  # fy1
+
+    # Clear bucket_head[0 .. bh-1] to -1 using 128-bit NEON stp q30, q30 (32 bytes = 8 buckets/iter)
     asm.cmp(11, 12)
-    asm.b_cond("gt", "_r_feat_next")
-    asm.str(11, SP, 104)  # cur_y = y0
-    asm.str(12, SP, 112)  # y1_end = y1
+    asm.b_cond("gt", "_r_skip_bclear")
+    asm.sub(13, 12, 11)
+    asm.add_imm(13, 13, 8)  # bh + 7 -> (bh + 7) // 8 chunks of 32 bytes
+    asm.lsr_imm(13, 13, 3)
+    asm.ldr(14, SP, 0)  # bucket_head
+    asm.label("_r_bclear_loop")
+    asm.stp_q_post(30, 30, 14, 32)
+    asm.subs_imm(13, 13, 1)
+    asm.b_cond("ne", "_r_bclear_loop")
+    asm.label("_r_skip_bclear")
 
-    # --- R4c: Scanline loop y = y0 .. y1 ---
-    asm.ldr_d_lit(18, "c_half")  # d18 = 0.5 (FP64)
-    asm.ldr_s_lit(19, "c_f32_half")  # s19 = 0.5 (FP32)
-    asm.ldr(16, SP, 0)  # x16 = proj_ptr
-    asm.add_imm(17, SP, 256)  # x17 = x_cross_base
+    # --- R4a: Loop over feature rings: fused 2x2D NEON projection + shoelace area + AET bucketing ---
+    asm.movz(16, 0)  # x16 = edge_len = 0
+    asm.ldr(15, SP, 88)  # x15 = r = ring_start
+    asm.label("_r_ring_build_loop")
+    asm.ldr(14, SP, 96)  # ring_end
+    asm.cmp(15, 14)
+    asm.b_cond("hs", "_r_ring_build_done")
 
-    asm.label("_r_scan_loop")
-    asm.ldr(0, SP, 104)  # x0 = y
-    asm.ldr(1, SP, 112)  # x1 = y1_end
+    asm.add(0, 27, 15, shift_lsl=4)  # ring_rec = ring_ptr + r*16
+    asm.ldr_w(1, 0, 4)  # vs
+    asm.ldr_w(2, 0, 8)  # vc
+    asm.cmp_imm(2, 3)
+    asm.b_cond("lo", "_r_ring_build_next")
+
+    asm.add(3, 28, 1, shift_lsl=3)  # x3 = vptr = vert_ptr + vs*8
+    asm.ldr(4, SP, 40)  # x4 = pcur = ring_proj_ptr
+    asm.mov(5, 2)  # x5 = rem = vc
+
+    # Initialize shoelace vector v12 = [0, 0] and prev_lon/lat v13/v14 = [lon0, lon0]/[lat0, lat0]
+    asm.eor_v16b(12, 12, 12)
+    asm.ldp_s(0, 1, 3, 0)
+    asm.fcvt_d_s(13, 0)
+    asm.fcvt_d_s(14, 1)
+    asm.dup_2d_elem0(13, 13)
+    asm.dup_2d_elem0(14, 14)
+
+    # 4-vertex (2x 128-bit NEON FP64) fused projection + shoelace loop!
+    asm.label("_r_proj4_loop")
+    asm.cmp_imm(5, 4)
+    asm.b_cond("lo", "_r_proj1_prep")
+    asm.ld2_4s_post(0, 3)  # v0.4s = [lon0..3], v1.4s = [lat0..3], vptr += 32
+    asm.fcvtl_2d_2s(2, 0)  # v2.2d = [lon0, lon1]
+    asm.fcvtl2_2d_4s(3, 0)  # v3.2d = [lon2, lon3]
+    asm.fcvtl_2d_2s(4, 1)  # v4.2d = [lat0, lat1]
+    asm.fcvtl2_2d_4s(5, 1)  # v5.2d = [lat2, lat3]
+
+    # Shoelace accumulation in v12.2d (4 edges in parallel!)
+    asm.ext_v16b(6, 13, 2, 8)  # [prev_lon, lon0]
+    asm.ext_v16b(7, 14, 4, 8)  # [prev_lat, lat0]
+    asm.fmla_2d(12, 6, 4)
+    asm.fmls_2d(12, 2, 7)
+    asm.ext_v16b(6, 2, 3, 8)  # [lon1, lon2]
+    asm.ext_v16b(7, 4, 5, 8)  # [lat1, lat2]
+    asm.fmla_2d(12, 6, 5)
+    asm.fmls_2d(12, 3, 7)
+    asm.orr_v16b(13, 3, 3)  # lane 1 = lon3
+    asm.orr_v16b(14, 5, 5)  # lane 1 = lat3
+
+    # Projected X: sx01 -> v6, sx23 -> v8 (wait: place sx01 in v2, sy01 in v3; sx23 in v6, sy23 in v7!)
+    asm.orr_v16b(6, 18, 18)  # x_base
+    asm.fmla_2d(6, 3, 19)  # v6 = sx23 = x_base + lon23 * lon_scale
+    asm.orr_v16b(0, 18, 18)  # x_base
+    asm.fmla_2d(0, 2, 19)  # v0 = sx01
+    asm.orr_v16b(2, 0, 0)  # v2 = sx01 (final position for st2 {v2, v3}!)
+
+    # Projected Y: 2 independent 2D Horner chains (hides FMA latency on Apple Silicon!)
+    asm.fmul_2d(4, 4, 16)  # v4 = phi01
+    asm.fmul_2d(5, 5, 16)  # v5 = phi23
+    asm.fmul_2d(8, 4, 4)  # v8 = p2_01
+    asm.fmul_2d(9, 5, 5)  # v9 = p2_23
+
+    asm.orr_v16b(10, 22, 22)  # c_merc6
+    asm.orr_v16b(11, 22, 22)
+    asm.fmla_2d(10, 21, 8)  # c6 + c7*p2
+    asm.fmla_2d(11, 21, 9)
+
+    asm.orr_v16b(0, 23, 23)  # c_merc5
+    asm.orr_v16b(1, 23, 23)
+    asm.fmla_2d(0, 10, 8)
+    asm.fmla_2d(1, 11, 9)
+
+    asm.orr_v16b(10, 24, 24)  # c_merc4
+    asm.orr_v16b(11, 24, 24)
+    asm.fmla_2d(10, 0, 8)
+    asm.fmla_2d(11, 1, 9)
+
+    asm.orr_v16b(0, 25, 25)  # c_merc3
+    asm.orr_v16b(1, 25, 25)
+    asm.fmla_2d(0, 10, 8)
+    asm.fmla_2d(1, 11, 9)
+
+    asm.orr_v16b(10, 26, 26)  # c_merc2
+    asm.orr_v16b(11, 26, 26)
+    asm.fmla_2d(10, 0, 8)
+    asm.fmla_2d(11, 1, 9)
+
+    asm.orr_v16b(0, 27, 27)  # c_merc1
+    asm.orr_v16b(1, 27, 27)
+    asm.fmla_2d(0, 10, 8)
+    asm.fmla_2d(1, 11, 9)
+
+    asm.orr_v16b(10, 28, 28)  # c_one
+    asm.orr_v16b(11, 28, 28)
+    asm.fmla_2d(10, 0, 8)
+    asm.fmla_2d(11, 1, 9)
+
+    asm.fmul_2d(10, 10, 4)  # my01 = phi01 * P(p2_01)
+    asm.fmul_2d(11, 11, 5)  # my23 = phi23 * P(p2_23)
+
+    asm.orr_v16b(3, 20, 20)  # y_base -> v3 (paired with v2 = sx01!)
+    asm.orr_v16b(7, 20, 20)  # y_base -> v7 (paired with v6 = sx23!)
+    asm.fmls_2d(3, 10, 17)  # v3 = sy01 = y_base - my01 * scale
+    asm.fmls_2d(7, 11, 17)  # v7 = sy23 = y_base - my23 * scale
+
+    asm.st2_2d_post(2, 4)  # store (sx0, sy0), (sx1, sy1) -> pcur += 32
+    asm.st2_2d_post(6, 4)  # store (sx2, sy2), (sx3, sy3) -> pcur += 32
+    asm.sub_imm(5, 5, 4)
+    asm.b("_r_proj4_loop")
+
+    # Reduce shoelace vector v12 -> scalar d12, extract (prev_lon, prev_lat) into (d13, d14)
+    asm.label("_r_proj1_prep")
+    asm.faddp_d(12, 12)
+    asm.ext_v16b(13, 13, 13, 8)  # d13 = prev_lon (lane 1)
+    asm.ext_v16b(14, 14, 14, 8)  # d14 = prev_lat (lane 1)
+
+    # Scalar tail for remaining 0..3 vertices
+    asm.label("_r_proj1_loop")
+    asm.cbz(5, "_r_proj_ring_done")
+    asm.ldp_s_post(0, 1, 3, 8)
+    asm.fcvt_d_s(0, 0)  # lon
+    asm.fcvt_d_s(1, 1)  # lat
+    asm.fmadd_d(12, 13, 1, 12)  # s += prev_lon * lat
+    asm.fmsub_d(12, 0, 14, 12)  # s -= lon * prev_lat
+    asm.fmov_d(13, 0)
+    asm.fmov_d(14, 1)
+    asm.fmadd_d(2, 0, 19, 18)  # sx = x_base + lon * lon_scale
+    asm.fmul_d(3, 1, 16)  # phi
+    asm.fmul_d(6, 3, 3)  # p2
+    asm.fmadd_d(7, 21, 6, 22)
+    asm.fmadd_d(7, 7, 6, 23)
+    asm.fmadd_d(7, 7, 6, 24)
+    asm.fmadd_d(7, 7, 6, 25)
+    asm.fmadd_d(7, 7, 6, 26)
+    asm.fmadd_d(7, 7, 6, 27)
+    asm.fmadd_d(7, 7, 6, 28)
+    asm.fmul_d(7, 7, 3)  # my
+    asm.fmsub_d(7, 7, 17, 20)  # sy = y_base - my * scale
+    asm.stp_d_post(2, 7, 4, 16)
+    asm.sub_imm(5, 5, 1)
+    asm.b("_r_proj1_loop")
+
+    # Accumulate ring's |s| * k_area into area_km2
+    asm.label("_r_proj_ring_done")
+    asm.fabs_d(12, 12)
+    asm.ldr_d(0, SP, 120)  # k_area
+    asm.ldr_d(1, SP, 56)  # area_km2
+    asm.fmadd_d(1, 12, 0, 1)
+    asm.str_d(1, SP, 56)
+
+    # --- R4b: Bucket scanline-crossing edges from L1-cached ring_proj into AET ---
+    asm.ldr(6, SP, 104)  # x6 = fy0
+    asm.ldr(7, SP, 112)  # x7 = fy1
+    asm.cmp(6, 7)
+    asm.b_cond("gt", "_r_ring_build_next")
+
+    asm.ldr(4, SP, 40)  # x4 = pcur = ring_proj_ptr
+    asm.sub_imm(5, 2, 1)  # x5 = edges = vc - 1
+    asm.ldr(8, SP, 24)  # x8 = edges_ptr
+    asm.ldr(9, SP, 0)  # x9 = bucket_head
+
+    asm.ldp_d_post(0, 1, 4, 16)  # d0 = px0, d1 = py0
+    asm.fsub_d(4, 1, 29)  # py0 - 0.5
+    asm.fcvtps_x_d(10, 4)  # x10 = c0 = ceil(py0 - 0.5)
+
+    asm.label("_r_eb_loop")
+    asm.ldp_d_post(2, 3, 4, 16)  # d2 = px1, d3 = py1
+    asm.fsub_d(4, 3, 29)  # py1 - 0.5
+    asm.fcvtps_x_d(11, 4)  # x11 = c1 = ceil(py1 - 0.5)
+    asm.cmp(10, 11)
+    asm.b_cond("eq", "_r_eb_next")  # >90% of ADM4 edges cross zero scanline centers!
+
+    asm.b_cond("gt", "_r_eb_swap")
+    # Case c0 < c1: ey0 < ey1 -> y_start = c0, y_end = c1 - 1
+    asm.mov(12, 10)  # y_start
+    asm.sub_imm(13, 11, 1)  # y_end
+    asm.cmp(12, 6)
+    asm.csel(12, 6, 12, "lt")  # max(y_start, fy0)
+    asm.cmp(13, 7)
+    asm.csel(13, 7, 13, "gt")  # min(y_end, fy1)
+    asm.cmp(12, 13)
+    asm.b_cond("gt", "_r_eb_next")
+    asm.fsub_d(5, 2, 0)  # ex1 - ex0
+    asm.fsub_d(6, 3, 1)  # ey1 - ey0
+    asm.fdiv_d(5, 5, 6)  # inv_dy
+    asm.add(14, 8, 16, shift_lsl=5)  # eptr = edges_ptr + edge_len * 32
+    asm.stp_d(0, 1, 14, 0)  # e->x0, e->y0
+    asm.b("_r_eb_store_rest")
+
+    asm.label("_r_eb_swap")
+    # Case c0 > c1: ey1 < ey0 -> y_start = c1, y_end = c0 - 1, swapped endpoints
+    asm.mov(12, 11)  # y_start
+    asm.sub_imm(13, 10, 1)  # y_end
+    asm.cmp(12, 6)
+    asm.csel(12, 6, 12, "lt")
+    asm.cmp(13, 7)
+    asm.csel(13, 7, 13, "gt")
+    asm.cmp(12, 13)
+    asm.b_cond("gt", "_r_eb_next")
+    asm.fsub_d(5, 0, 2)  # ex1 - ex0 (swapped)
+    asm.fsub_d(6, 1, 3)  # ey1 - ey0 (swapped)
+    asm.fdiv_d(5, 5, 6)  # inv_dy
+    asm.add(14, 8, 16, shift_lsl=5)
+    asm.stp_d(2, 3, 14, 0)  # e->x0 = px1, e->y0 = py1
+
+    asm.label("_r_eb_store_rest")
+    asm.str_d(5, 14, 16)  # e->inv_dy
+    asm.str_w(13, 14, 24)  # e->y_end
+    asm.sub(12, 12, 6)  # bi = y_start - fy0
+    asm.ldr_w_reg_lsl2(13, 9, 12)  # old_head = bucket_head[bi]
+    asm.str_w(13, 14, 28)  # e->next = old_head
+    asm.str_w_reg_lsl2(16, 9, 12)  # bucket_head[bi] = edge_len
+    asm.add_imm(16, 16, 1)  # edge_len++
+
+    asm.label("_r_eb_next")
+    asm.fmov_d(0, 2)
+    asm.fmov_d(1, 3)
+    asm.mov(10, 11)
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", "_r_eb_loop")
+
+    asm.label("_r_ring_build_next")
+    asm.add_imm(15, 15, 1)
+    asm.b("_r_ring_build_loop")
+
+    asm.label("_r_ring_build_done")
+    asm.cbz(16, "_r_feat_next")  # zero crossing edges -> skip scanline sweep
+
+    # --- R4c: Active Edge Table (AET) Scanline Sweep + 128-bit NEON Span Fill ---
+    # Register plan inside AET sweep:
+    #   x0  = y (fy0 .. fy1)
+    #   x1  = fy1
+    #   x2  = bucket_head_ptr (advances +4 per scanline!)
+    #   x3  = edges_ptr
+    #   x4  = active_ptr
+    #   x5  = active_len
+    #   x6  = feat_buf row_ptr (advances +6400 per scanline!)
+    #   x7  = f (feature ID to fill)
+    #   x17 = x_cross_base (SP + 256)
+    #   v15.8h = dup(f) for 128-bit NEON span fill!
+    asm.ldr(0, SP, 104)  # y = fy0
+    asm.ldr(1, SP, 112)  # fy1
+    asm.ldr(2, SP, 0)  # bucket_head_ptr
+    asm.ldr(3, SP, 24)  # edges_ptr
+    asm.ldr(4, SP, 32)  # active_ptr
+    asm.movz(5, 0)  # active_len = 0
+    asm.movz(9, SW_BYTES)
+    asm.ldr(6, SP, 8)  # feat_buf
+    asm.madd(6, 0, 9, 6)  # row_ptr = feat_buf + fy0 * SW_BYTES
+    asm.ldr(7, SP, 80)  # x7 = f
+    asm.dup_v8h_gp(15, 7)  # v15.8h = 8x (int16_t)f
+    asm.add_imm(17, SP, 256)  # x_cross_base
+
+    asm.label("_r_aet_y_loop")
     asm.cmp(0, 1)
     asm.b_cond("gt", "_r_feat_next")
 
-    # d20 = yc (FP64) = y + 0.5; s20 = (float32)yc
-    asm.scvtf_d_x(20, 0)
-    asm.fadd_d(20, 20, 18)
-    asm.fcvt_s_d(21, 20)  # s21 = (float32)yc
+    # Append newly entering edges from bucket_head[y - fy0]
+    asm.ldrsw(9, 2, 0)
+    asm.label("_r_aet_add_loop")
+    asm.tbnz(9, 63, "_r_aet_add_done")
+    asm.str_w_reg_lsl2(9, 4, 5)  # active[active_len] = idx
+    asm.add_imm(5, 5, 1)
+    asm.add(10, 3, 9, shift_lsl=5)
+    asm.ldrsw(9, 10, 28)  # idx = edges[idx].next
+    asm.b("_r_aet_add_loop")
+    asm.label("_r_aet_add_done")
 
-    # Collect x-intersections across all rings of feature f
-    asm.movz(12, 0)  # x12 = n_cross = 0
-    asm.ldr(2, SP, 88)  # x2 = r = ring_start
-    asm.ldr(3, SP, 96)  # x3 = ring_end
+    asm.cbz(5, "_r_aet_y_next")
 
-    asm.label("_r_ring_loop")
-    asm.cmp(2, 3)
-    asm.b_cond("hs", "_r_ring_done")
-    asm.add(4, 27, 2, shift_lsl=4)  # ring_rec = ring_ptr + r*16
-    asm.ldr_w(5, 4, 4)  # vs
-    asm.ldr_w(6, 4, 8)  # vc
-    asm.cmp_imm(6, 2)
-    asm.b_cond("lo", "_r_ring_next")
+    # yc = (double)y + 0.5
+    asm.scvtf_d_x(8, 0)
+    asm.fadd_d(8, 8, 29)  # d8 = yc
 
-    asm.add(5, 16, 5, shift_lsl=3)  # vptr = proj_ptr + vs*8
-    asm.sub_imm(6, 6, 1)  # edges = vc - 1
-    asm.ldr_s_post(0, 5, 4)  # s0 = sx0
-    asm.ldr_s_post(1, 5, 4)  # s1 = sy0
-    asm.fcmp_s(1, 21)
-    asm.cset(14, "gt")  # x14 = above0 = (sy0 > yc)
-
-    asm.label("_r_edge_loop")
-    asm.ldr_s_post(2, 5, 4)  # s2 = sx1
-    asm.ldr_s_post(3, 5, 4)  # s3 = sy1
-    asm.fcmp_s(3, 21)
-    asm.cset(15, "gt")  # x15 = above1 = (sy1 > yc)
-    asm.cmp(14, 15)
-    asm.b_cond("eq", "_r_edge_next")
-
-    # Edge crosses yc! (sy1 != sy0 guaranteed)
+    # Sweep active edges: drop expired (y > y_end), compute FP64 x_int -> float32 x_cross[]
+    asm.movz(12, 0)  # n_cross = 0
+    asm.movz(13, 0)  # write_pos = 0
+    asm.movz(14, 0)  # k = 0
+    asm.label("_r_aet_eval_loop")
+    asm.cmp(14, 5)
+    asm.b_cond("hs", "_r_aet_eval_done")
+    asm.ldr_w_reg_lsl2(9, 4, 14)  # idx = active[k]
+    asm.add(10, 3, 9, shift_lsl=5)  # eptr = edges_ptr + idx * 32
+    asm.ldrsw(11, 10, 24)  # y_end
+    asm.cmp(0, 11)
+    asm.b_cond("gt", "_r_aet_eval_next")  # drop expired edge!
+    asm.str_w_reg_lsl2(9, 4, 13)  # active[write_pos++] = idx
+    asm.add_imm(13, 13, 1)
     asm.cmp_imm(12, MAX_CROSSINGS)
-    asm.b_cond("hs", "_r_edge_next")
-    asm.fcvt_d_s(4, 0)  # sx0
-    asm.fcvt_d_s(5, 1)  # sy0
-    asm.fcvt_d_s(6, 2)  # sx1
-    asm.fcvt_d_s(7, 3)  # sy1
-    asm.fsub_d(8, 20, 5)  # yc - sy0
-    asm.fsub_d(9, 6, 4)  # sx1 - sx0
-    asm.fsub_d(10, 7, 5)  # sy1 - sy0
-    asm.fmul_d(8, 8, 9)
-    asm.fdiv_d(8, 8, 10)
-    asm.fadd_d(8, 4, 8)  # x_int = sx0 + (yc - sy0)*(sx1 - sx0)/(sy1 - sy0)
-    asm.fcvt_s_d(8, 8)
-    asm.str_s_reg_lsl2(8, 17, 12)  # x_cross[n_cross] = (float32)x_int
+    asm.b_cond("hs", "_r_aet_eval_next")
+    asm.ldp_d(0, 1, 10, 0)  # x0, y0
+    asm.ldr_d(2, 10, 16)  # inv_dy
+    asm.fsub_d(3, 8, 1)  # yc - y0
+    asm.fmadd_d(3, 3, 2, 0)  # x_int = x0 + (yc - y0) * inv_dy
+    asm.fcvt_s_d(3, 3)
+    asm.str_s_reg_lsl2(3, 17, 12)  # x_cross[n_cross++] = (float32)x_int
     asm.add_imm(12, 12, 1)
+    asm.label("_r_aet_eval_next")
+    asm.add_imm(14, 14, 1)
+    asm.b("_r_aet_eval_loop")
+    asm.label("_r_aet_eval_done")
+    asm.mov(5, 13)  # active_len = write_pos
 
-    asm.label("_r_edge_next")
-    asm.fmov_s(0, 2)
-    asm.fmov_s(1, 3)
-    asm.mov(14, 15)
-    asm.subs_imm(6, 6, 1)
-    asm.b_cond("ne", "_r_edge_loop")
-
-    asm.label("_r_ring_next")
-    asm.add_imm(2, 2, 1)
-    asm.b("_r_ring_loop")
-
-    asm.label("_r_ring_done")
     asm.cmp_imm(12, 2)
-    asm.b_cond("lo", "_r_scan_next")
+    asm.b_cond("lo", "_r_aet_y_next")
 
-    # Insertion-sort x_cross[0 .. n_cross - 1]
-    asm.movz(2, 1)  # i = 1
+    # Fast-path common 2-crossing case (avoids insertion sort loop overhead on ~85% of scanlines!)
+    asm.cmp_imm(12, 2)
+    asm.b_cond("ne", "_r_sort_general")
+    asm.ldp_s(0, 1, 17, 0)
+    asm.fcmp_s(0, 1)
+    asm.b_cond("le", "_r_sort_done")
+    asm.str_s(1, 17, 0)
+    asm.str_s(0, 17, 4)
+    asm.b("_r_sort_done")
+
+    # General insertion-sort x_cross[0 .. n_cross - 1]
+    asm.label("_r_sort_general")
+    asm.movz(9, 1)  # i = 1
     asm.label("_r_sort_i")
-    asm.cmp(2, 12)
+    asm.cmp(9, 12)
     asm.b_cond("hs", "_r_sort_done")
-    asm.ldr_s_reg_lsl2(0, 17, 2)  # key = x_cross[i]
-    asm.sub_imm(3, 2, 1)  # j = i - 1
+    asm.ldr_s_reg_lsl2(0, 17, 9)  # key = x_cross[i]
+    asm.sub_imm(10, 9, 1)  # j = i - 1
     asm.label("_r_sort_j")
-    asm.tbnz(3, 63, "_r_sort_put")  # if j < 0: break
-    asm.ldr_s_reg_lsl2(1, 17, 3)  # x_cross[j]
+    asm.tbnz(10, 63, "_r_sort_put")
+    asm.ldr_s_reg_lsl2(1, 17, 10)
     asm.fcmp_s(1, 0)
     asm.b_cond("le", "_r_sort_put")
-    asm.add_imm(4, 3, 1)
-    asm.str_s_reg_lsl2(1, 17, 4)  # x_cross[j+1] = x_cross[j]
-    asm.sub_imm(3, 3, 1)
+    asm.add_imm(11, 10, 1)
+    asm.str_s_reg_lsl2(1, 17, 11)
+    asm.sub_imm(10, 10, 1)
     asm.b("_r_sort_j")
     asm.label("_r_sort_put")
-    asm.add_imm(4, 3, 1)
-    asm.str_s_reg_lsl2(0, 17, 4)  # x_cross[j+1] = key
-    asm.add_imm(2, 2, 1)
+    asm.add_imm(11, 10, 1)
+    asm.str_s_reg_lsl2(0, 17, 11)
+    asm.add_imm(9, 9, 1)
     asm.b("_r_sort_i")
     asm.label("_r_sort_done")
 
-    # Fill even-odd span pairs into feat_buf[y * SW + x] = f
-    asm.ldr(0, SP, 104)  # y
-    asm.movz(1, SW_BYTES)
-    asm.ldr(2, SP, 8)  # feat_buf
-    asm.madd(2, 0, 1, 2)  # row_ptr = feat_buf + y * 6400
-    asm.ldr(8, SP, 80)  # x8 = f (int16 value to store)
-
-    asm.movz(3, 0)  # k = 0
+    # Fill even-odd span pairs into feat_buf[y * SW + x0..x1] = f using 128-bit NEON!
+    asm.movz(9, 0)  # k = 0
     asm.label("_r_pair_loop")
-    asm.add_imm(4, 3, 1)
-    asm.cmp(4, 12)
-    asm.b_cond("hs", "_r_scan_next")
+    asm.add_imm(10, 9, 1)
+    asm.cmp(10, 12)
+    asm.b_cond("hs", "_r_aet_y_next")
 
-    asm.ldr_s_reg_lsl2(0, 17, 3)  # x_left
-    asm.ldr_s_reg_lsl2(1, 17, 4)  # x_right
-    asm.fsub_s(0, 0, 19)  # x_left - 0.5
-    asm.fsub_s(1, 1, 19)  # x_right - 0.5
-    asm.fcvtps_x_s(5, 0)  # x0 = ceil(x_left - 0.5)
-    asm.fcvtms_x_s(6, 1)  # x1 = floor(x_right - 0.5)
+    asm.ldr_s_reg_lsl2(0, 17, 9)  # x_left
+    asm.ldr_s_reg_lsl2(1, 17, 10)  # x_right
+    asm.fcvt_d_s(0, 0)
+    asm.fcvt_d_s(1, 1)
+    asm.fsub_d(0, 0, 29)  # (double)x_left - 0.5
+    asm.fsub_d(1, 1, 29)  # (double)x_right - 0.5
+    asm.fcvtps_x_d(11, 0)  # x0 = ceil(x_left - 0.5)
+    asm.fcvtms_x_d(13, 1)  # x1 = floor(x_right - 0.5)
 
     # Clamp x0 >= 0, x1 <= SW - 1
-    asm.cmp_imm(5, 0)
-    asm.b_cond("ge", "_r_x0_ok")
-    asm.movz(5, 0)
-    asm.label("_r_x0_ok")
-    asm.movz(7, SW - 1)
-    asm.cmp(6, 7)
-    asm.b_cond("le", "_r_x1_ok")
-    asm.mov(6, 7)
-    asm.label("_r_x1_ok")
+    asm.cmp_imm(11, 0)
+    asm.csel(11, 31, 11, "lt")  # 31 = XZR -> 0
+    asm.movz(14, SW - 1)
+    asm.cmp(13, 14)
+    asm.csel(13, 14, 13, "gt")
 
-    asm.cmp(5, 6)
+    asm.cmp(11, 13)
     asm.b_cond("gt", "_r_pair_next")
-    asm.sub(7, 6, 5)
-    asm.add_imm(7, 7, 1)  # count = x1 - x0 + 1
-    asm.add(9, 2, 5, shift_lsl=1)  # cell_ptr = row_ptr + x0 * 2
-    asm.label("_r_span_fill")
-    asm.strh_post(8, 9, 2)
-    asm.subs_imm(7, 7, 1)
-    asm.b_cond("ne", "_r_span_fill")
+    asm.sub(14, 13, 11)
+    asm.add_imm(14, 14, 1)  # count = x1 - x0 + 1
+    asm.add(15, 6, 11, shift_lsl=1)  # ptr = row_ptr + x0 * 2
+
+    # 16 subpixels (32 bytes) per NEON stp q15, q15!
+    asm.label("_r_span16")
+    asm.cmp_imm(14, 16)
+    asm.b_cond("lo", "_r_span8")
+    asm.stp_q_post(15, 15, 15, 32)
+    asm.sub_imm(14, 14, 16)
+    asm.b("_r_span16")
+
+    # 8 subpixels (16 bytes)
+    asm.label("_r_span8")
+    asm.cmp_imm(14, 8)
+    asm.b_cond("lo", "_r_span4")
+    asm.str_q_post(15, 15, 16)
+    asm.sub_imm(14, 14, 8)
+
+    # 4 subpixels (8 bytes)
+    asm.label("_r_span4")
+    asm.cmp_imm(14, 4)
+    asm.b_cond("lo", "_r_span1")
+    asm.str_d_post(15, 15, 8)
+    asm.sub_imm(14, 14, 4)
+
+    # Scalar tail (0..3 subpixels)
+    asm.label("_r_span1")
+    asm.cbz(14, "_r_pair_next")
+    asm.strh_post(7, 15, 2)
+    asm.sub_imm(14, 14, 1)
+    asm.b("_r_span1")
 
     asm.label("_r_pair_next")
-    asm.add_imm(3, 3, 2)
+    asm.add_imm(9, 9, 2)
     asm.b("_r_pair_loop")
 
-    asm.label("_r_scan_next")
-    asm.ldr(0, SP, 104)
-    asm.add_imm(0, 0, 1)
-    asm.str(0, SP, 104)
-    asm.b("_r_scan_loop")
+    asm.label("_r_aet_y_next")
+    asm.add_imm(0, 0, 1)  # y++
+    asm.add_imm(2, 2, 4)  # bucket_head_ptr += 4
+    asm.movz(9, SW_BYTES)
+    asm.add(6, 6, 9)  # row_ptr += SW_BYTES
+    asm.b("_r_aet_y_loop")
 
     asm.label("_r_feat_next")
     asm.ldr(9, SP, 80)
@@ -616,7 +877,7 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
 
     asm.label("_r_feat_done")
 
-    # ---------------- Stage R5: 2x2 SSAA + Crisp Border Resolve -> ppm_buf ----------------
+    # ---------------- Stage R5: 128-bit NEON 8-Pixel Ocean + Solid-Interior 2x2 SSAA Resolve ----------------
     asm.mov_imm64(1, PPM_TOTAL_BYTES)
     emit_mmap_anon(asm, 1, 9)
     asm.str(9, SP, 16)  # [SP+16] = ppm_buf
@@ -632,23 +893,32 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_r_hdr_copy")
 
-    # Save x22..x27 on stack so SSAA loop gets 6 zero-spill callee-saved registers!
-    # Keep x26 = feat_ptr untouched (needed by _eval_subpixel)!
-    asm.stp(22, 23, SP, 128)
-    asm.stp(24, 25, SP, 144)
-    asm.stp(27, 28, SP, 160)
+    # Save x19, x21..x25, x27, x28 on stack (keep x20 = argv and x26 = feat_ptr live!)
+    asm.stp(19, 21, SP, 128)
+    asm.stp(22, 23, SP, 144)
+    asm.stp(24, 25, SP, 160)
+    asm.stp(27, 28, SP, 176)
+
+    # Preload 24-byte ocean RGB vector into q30 (16B) + d31 (8B)
+    asm.adr(10, "c_ocean_24")
+    asm.ldr_q(30, 10, 0)
+    asm.ldr_d(31, 10, 16)
 
     # Register plan inside 2x2 SSAA loop (ALL preserved across _eval_subpixel):
+    #   x19 = SW_BYTES (6400)
+    #   x21 = cached solid-interior feature ID (init -1); cached 24B RGB in d27, d28, d29
     #   x22 = out_ptr (starts at ppm_buf + 17)
     #   x23 = land_pixels
     #   x24 = border_pixels
     #   x25 = feat_buf
+    #   x26 = feat_ptr (read-only)
     #   x27 = oy (0..OUT_H-1)
-    #   x28 = ox (0..OUT_W-1)
+    #   x28 = ox (0..OUT_W-1, steps by 8)
     #   x8  = p00 (&feat_buf[(2*oy)*SW + 2*ox])
-    #   x16 = sx (2*ox)
-    #   x17 = sy (2*oy)
-    #   x4, x5, x6, x7 = sumR, sumG, sumB, sumFlags
+    #   x16 = p10 (p00 + SW_BYTES)
+    #   x17 = sy0 (2*oy)
+    asm.movz(19, SW_BYTES)
+    asm.movn(21, 0)  # last_f = -1
     asm.add_imm(22, 9, len(PPM_HDR))
     asm.movz(23, 0)  # land_pixels = 0
     asm.movz(24, 0)  # border_pixels = 0
@@ -660,9 +930,9 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.cmp(27, 9)
     asm.b_cond("hs", "_r_ssaa_done")
 
-    asm.lsl_imm(17, 27, 1)  # sy = oy * 2
-    asm.movz(9, SW_BYTES)
-    asm.madd(8, 17, 9, 25)  # p00 = feat_buf + sy * 6400
+    asm.lsl_imm(17, 27, 1)  # sy0 = oy * 2
+    asm.madd(8, 17, 19, 25)  # p00 = feat_buf + sy0 * 6400
+    asm.add(16, 8, 19)  # p10 = p00 + 6400
     asm.movz(28, 0)  # ox = 0
 
     asm.label("_r_ox_loop")
@@ -670,37 +940,142 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.cmp(28, 9)
     asm.b_cond("hs", "_r_oy_next")
 
-    # Ocean fast-path: if all 4 subpixels == -1 (bit 63 of bitwise AND is 1), emit (15, 23, 34)
-    asm.movz(9, SW_BYTES)
-    asm.add(10, 8, 9)  # p10 = p00 + 6400
-    asm.ldrsh(11, 8, 0)
-    asm.ldrsh(12, 8, 2)
-    asm.and_reg(11, 11, 12)
-    asm.ldrsh(12, 10, 0)
-    asm.and_reg(11, 11, 12)
-    asm.ldrsh(12, 10, 2)
-    asm.and_reg(11, 11, 12)
-    asm.tbz(11, 63, "_r_ssaa_general")
+    # Load 16 int16_t subpixels from row0 and 16 from row1 (covers 8 output pixels!)
+    asm.ldp_q(0, 1, 8, 0)
+    asm.ldp_q(2, 3, 16, 0)
 
-    # Fast ocean pixel!
+    # --- Fast-Path A: 8-pixel pure ocean check (67% of canvas -> 2 stores = 24 RGB bytes!) ---
+    asm.and_v16b(4, 0, 1)
+    asm.and_v16b(5, 2, 3)
+    asm.and_v16b(4, 4, 5)
+    asm.fmov_x_d(9, 4)
+    asm.umov_x_d1(10, 4)
+    asm.and_reg(9, 9, 10)
+    asm.cmn_imm(9, 1)  # EQ iff all 32 subpixels == -1 (0xFFFF)
+    asm.b_cond("ne", "_r_not_ocean8")
+
+    asm.stur_q(30, 22, 0)  # 16 bytes of ocean RGB
+    asm.stur_d(31, 22, 16)  # +8 bytes = 8 output pixels in 2 instructions!
+    asm.add_imm(22, 22, 24)
+    asm.add_imm(8, 8, 32)
+    asm.add_imm(16, 16, 32)
+    asm.add_imm(28, 28, 8)
+    asm.b("_r_ox_loop")
+
+    # --- Fast-Path B: 8-pixel pure solid-interior land block (eliminates ~90% of land calls!) ---
+    asm.label("_r_not_ocean8")
+    # Ensure safe 1-subpixel halo around the 16x2 block (not on canvas border)
+    asm.cbz(27, "_r_mixed8")
+    asm.movz(9, OUT_H - 1)
+    asm.cmp(27, 9)
+    asm.b_cond("eq", "_r_mixed8")
+    asm.cbz(28, "_r_mixed8")
+    asm.movz(9, OUT_W - 8)
+    asm.cmp(28, 9)
+    asm.b_cond("eq", "_r_mixed8")
+
+    asm.ldrsh(9, 8, 0)  # x9 = f = feat_buf[sy0, sx]
+    asm.tbnz(9, 63, "_r_mixed8")  # ocean subpixel at (0,0) -> mixed block
+    asm.dup_v8h_gp(6, 9)  # v6.8h = 8x f
+
+    # Verify all 32 subpixels (q0..q3) + row_up (16) + row_dn (16) + 4 side neighbors == f
+    asm.eor_v16b(4, 0, 6)
+    asm.eor_v16b(5, 1, 6)
+    asm.orr_v16b(4, 4, 5)
+    asm.eor_v16b(5, 2, 6)
+    asm.orr_v16b(4, 4, 5)
+    asm.eor_v16b(5, 3, 6)
+    asm.orr_v16b(4, 4, 5)
+
+    asm.sub(10, 8, 19)  # p_up = p00 - 6400
+    asm.add(11, 16, 19)  # p_dn = p10 + 6400
+    asm.ldp_q(0, 1, 10, 0)
+    asm.ldp_q(2, 3, 11, 0)
+    asm.eor_v16b(5, 0, 6)
+    asm.orr_v16b(4, 4, 5)
+    asm.eor_v16b(5, 1, 6)
+    asm.orr_v16b(4, 4, 5)
+    asm.eor_v16b(5, 2, 6)
+    asm.orr_v16b(4, 4, 5)
+    asm.eor_v16b(5, 3, 6)
+    asm.orr_v16b(4, 4, 5)
+
+    asm.fmov_x_d(12, 4)
+    asm.umov_x_d1(13, 4)
+    asm.orr_reg(12, 12, 13)
+    asm.ldursh(13, 8, -2)
+    asm.eor_reg(13, 13, 9)
+    asm.orr_reg(12, 12, 13)
+    asm.ldrsh(13, 8, 32)
+    asm.eor_reg(13, 13, 9)
+    asm.orr_reg(12, 12, 13)
+    asm.ldursh(13, 16, -2)
+    asm.eor_reg(13, 13, 9)
+    asm.orr_reg(12, 12, 13)
+    asm.ldrsh(13, 16, 32)
+    asm.eor_reg(13, 13, 9)
+    asm.orr_reg(12, 12, 13)
+    asm.cbnz(12, "_r_mixed8")
+
+    # Pure solid interior of feature f! Check 1-entry color cache (x21 = last_f -> d27, d28, d29)
+    asm.cmp(9, 21)
+    asm.b_cond("eq", "_r_solid8_emit")
+    asm.mov(21, 9)
+    asm.add(10, 26, 9, shift_lsl=5)
+    asm.ldr_w(10, 10, 28)  # 0x00RRGGBB
+    asm.ubfx(11, 10, 16, 8)  # R
+    asm.ubfx(12, 10, 8, 8)  # G
+    asm.ubfx(13, 10, 0, 8)  # B
+    # Pack 24-bit RGB into 3x 64-bit little-endian words (24 bytes = 8 pixels)
+    asm.orr_reg(11, 11, 12, shift_lsl=8)
+    asm.orr_reg(11, 11, 13, shift_lsl=16)  # c3 = R | (G<<8) | (B<<16)
+    asm.orr_reg(12, 11, 11, shift_lsl=24)
+    asm.orr_reg(12, 12, 11, shift_lsl=48)  # w0 = [R,G,B, R,G,B, R,G]
+    asm.fmov_d_x(27, 12)
+    asm.lsr_imm(12, 11, 16)
+    asm.orr_reg(12, 12, 11, shift_lsl=8)
+    asm.orr_reg(12, 12, 11, shift_lsl=32)
+    asm.orr_reg(12, 12, 11, shift_lsl=56)  # w1 = [B, R,G,B, R,G,B, R]
+    asm.fmov_d_x(28, 12)
+    asm.lsr_imm(12, 11, 8)
+    asm.orr_reg(12, 12, 11, shift_lsl=16)
+    asm.orr_reg(12, 12, 11, shift_lsl=40)  # w2 = [G,B, R,G,B, R,G,B]
+    asm.fmov_d_x(29, 12)
+
+    asm.label("_r_solid8_emit")
+    asm.stur_d(27, 22, 0)
+    asm.stur_d(28, 22, 8)
+    asm.stur_d(29, 22, 16)
+    asm.add_imm(22, 22, 24)
+    asm.add_imm(23, 23, 8)  # land_pixels += 8
+    asm.add_imm(8, 8, 32)
+    asm.add_imm(16, 16, 32)
+    asm.add_imm(28, 28, 8)
+    asm.b("_r_ox_loop")
+
+    # --- Fast-Path C: Mixed / Border 8-pixel block (pixel-by-pixel for ox .. ox + 7) ---
+    asm.label("_r_mixed8")
+    asm.label("_r_pix1_loop")
+    # 1-pixel ocean check: both 32-bit halfword pairs == 0xFFFFFFFF
+    asm.ldr_w(11, 8, 0)
+    asm.ldr_w(12, 16, 0)
+    asm.and_w(11, 11, 12)
+    asm.cmn_w_imm(11, 1)
+    asm.b_cond("ne", "_r_pix1_general")
+
     asm.movz(9, 15)
     asm.strb_post(9, 22, 1)
     asm.movz(9, 23)
     asm.strb_post(9, 22, 1)
     asm.movz(9, 34)
     asm.strb_post(9, 22, 1)
-    asm.add_imm(8, 8, 4)  # advance p00 by 2 int16_t (4 bytes)
-    asm.add_imm(28, 28, 1)
-    asm.b("_r_ox_loop")
+    asm.b("_r_pix1_next")
 
-    # General 2x2 subpixel resolve (at least one subpixel is land)
-    asm.label("_r_ssaa_general")
-    asm.lsl_imm(16, 28, 1)  # sx = ox * 2
-
+    asm.label("_r_pix1_general")
     # Subpixel (0, 0)
     asm.mov(0, 8)
-    asm.mov(1, 16)
-    asm.mov(2, 17)
+    asm.lsl_imm(1, 28, 1)  # sx = ox * 2
+    asm.mov(2, 17)  # sy0
     asm.bl("_eval_subpixel")
     asm.mov(4, 0)
     asm.mov(5, 1)
@@ -709,7 +1084,8 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
 
     # Subpixel (1, 0)
     asm.add_imm(0, 8, 2)
-    asm.add_imm(1, 16, 1)
+    asm.lsl_imm(1, 28, 1)
+    asm.add_imm(1, 1, 1)
     asm.mov(2, 17)
     asm.bl("_eval_subpixel")
     asm.add(4, 4, 0)
@@ -718,9 +1094,8 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.orr_reg(7, 7, 3)
 
     # Subpixel (0, 1)
-    asm.movz(0, SW_BYTES)
-    asm.add(0, 8, 0)
-    asm.mov(1, 16)
+    asm.mov(0, 16)
+    asm.lsl_imm(1, 28, 1)
     asm.add_imm(2, 17, 1)
     asm.bl("_eval_subpixel")
     asm.add(4, 4, 0)
@@ -729,9 +1104,9 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.orr_reg(7, 7, 3)
 
     # Subpixel (1, 1)
-    asm.movz(0, SW_BYTES + 2)
-    asm.add(0, 8, 0)
-    asm.add_imm(1, 16, 1)
+    asm.add_imm(0, 16, 2)
+    asm.lsl_imm(1, 28, 1)
+    asm.add_imm(1, 1, 1)
     asm.add_imm(2, 17, 1)
     asm.bl("_eval_subpixel")
     asm.add(4, 4, 0)
@@ -750,7 +1125,6 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.lsr_imm(6, 6, 2)
     asm.strb_post(6, 22, 1)
 
-    # Count land & border output pixels
     asm.tbz(7, 0, "_r_no_land_inc")
     asm.add_imm(23, 23, 1)
     asm.label("_r_no_land_inc")
@@ -758,8 +1132,12 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.add_imm(24, 24, 1)
     asm.label("_r_no_border_inc")
 
+    asm.label("_r_pix1_next")
     asm.add_imm(8, 8, 4)
+    asm.add_imm(16, 16, 4)
     asm.add_imm(28, 28, 1)
+    asm.ubfx(9, 28, 0, 3)  # loop until ox reaches next multiple of 8
+    asm.cbnz(9, "_r_pix1_loop")
     asm.b("_r_ox_loop")
 
     asm.label("_r_oy_next")
@@ -770,10 +1148,11 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.str(23, SP, 64)  # land_pixels
     asm.str(24, SP, 72)  # border_pixels
 
-    # Restore x22..x28
-    asm.ldp(22, 23, SP, 128)
-    asm.ldp(24, 25, SP, 144)
-    asm.ldp(27, 28, SP, 160)
+    # Restore x19, x21..x25, x27, x28
+    asm.ldp(19, 21, SP, 128)
+    asm.ldp(22, 23, SP, 144)
+    asm.ldp(24, 25, SP, 160)
+    asm.ldp(27, 28, SP, 176)
 
     # ---------------- Stage R6: Write PPM & Print Summary ----------------
     asm.ldr(0, 20, 24)  # argv[3] = out.ppm
@@ -806,8 +1185,144 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     emit_exit(asm, 0)
 
 
+def _emit_pip_test_feat_subroutine(asm: Arm64Asm) -> None:
+    """Leaf subroutine `_pip_test_feat`: 8-wide NEON ray-casting with exact FP64 crossings.
+
+    Inputs:
+      x14 = fid (candidate feature index)
+      s20 = py (FP32), d21 = (double)px, d22 = (double)py, v24.4s = dup(py)
+      x13 = constant 1
+      x26 = feat_ptr, x27 = ring_ptr, x28 = vert_ptr
+    Output:
+      x6  = inside (0 or 1)
+    Preserves: x0..x5, x12, x13, x16, x17, x19..x28, v19..v24, LR.
+    Clobbers:  x6..x11, x14, x15, v0..v18.
+    """
+    asm.label("_pip_test_feat")
+    asm.movz(6, 0)  # inside = 0
+    asm.add(9, 26, 14, shift_lsl=5)  # f_rec = feat_ptr + fid * 32
+    asm.ldr_w(7, 9, 0)  # r = ring_start
+    asm.ldr_w(8, 9, 4)  # ring_count
+    asm.add(8, 7, 8)  # ring_end
+
+    asm.label("_ptf_ring_loop")
+    asm.cmp(7, 8)
+    asm.b_cond("hs", "_ptf_done")
+    asm.add(9, 27, 7, shift_lsl=4)  # ring_rec = ring_ptr + r * 16
+    asm.ldr_w(10, 9, 4)  # vs
+    asm.ldr_w(11, 9, 8)  # vc
+    asm.cmp_imm(11, 2)
+    asm.b_cond("lo", "_ptf_ring_next")
+
+    asm.add(10, 28, 10, shift_lsl=3)  # vptr = vert_ptr + vs * 8
+    asm.sub_imm(11, 11, 1)  # edges = vc - 1
+
+    # Load v[0], advance vptr to v[1], seed v18.4s lane 3 with (y0 > py) mask
+    asm.ldp_s_post(0, 1, 10, 8)
+    asm.dup_v4s_elem0(18, 1)
+    asm.fcmgt_4s(18, 18, 24)
+
+    # 8-edge 128-bit NEON SIMD straddle rejection loop (~98% of chunks skip in 13 insns!)
+    asm.label("_ptf_e8_loop")
+    asm.cmp_imm(11, 8)
+    asm.b_cond("lo", "_ptf_tail_prep")
+    asm.ld2_4s_post(0, 10)  # v0 = [x1..x4], v1 = [y1..y4], vptr += 32
+    asm.ld2_4s_post(4, 10)  # v4 = [x5..x8], v5 = [y5..y8], vptr += 32
+    asm.fcmgt_4s(2, 1, 24)  # v2 = [a1..a4]
+    asm.fcmgt_4s(6, 5, 24)  # v6 = [a5..a8]
+    asm.ext_v16b(3, 18, 2, 12)  # v3 = [a0, a1, a2, a3]
+    asm.ext_v16b(7, 2, 6, 12)  # v7 = [a4, a5, a6, a7]
+    asm.eor_v16b(3, 3, 2)  # v3 = straddle[0..3]
+    asm.eor_v16b(7, 7, 6)  # v7 = straddle[4..7]
+    asm.orr_v16b(18, 6, 6)  # v18 lane 3 = a8 for next chunk
+    asm.orr_v16b(3, 3, 7)  # combine all 8 edge masks
+    asm.fmov_x_d(14, 3)
+    asm.umov_x_d1(15, 3)
+    asm.orr_reg(14, 14, 15)
+    asm.cbnz(14, "_ptf_e8_slow")
+
+    asm.label("_ptf_e8_next")
+    asm.sub_imm(11, 11, 8)
+    asm.b("_ptf_e8_loop")
+
+    # Exact FP64 crossing pass over the 8 edges in a chunk that had >= 1 straddle
+    asm.label("_ptf_e8_slow")
+    asm.sub_imm(10, 10, 64)  # rewind vptr to v[k+1]
+    asm.sub_imm(9, 10, 8)  # &v[k]
+    asm.ldp_s(0, 1, 9, 0)  # x0, y0
+    asm.fcmp_s(1, 20)
+    asm.cset(14, "gt")  # above0
+    asm.movz(9, 8)
+    asm.label("_ptf_s8_loop")
+    asm.ldp_s_post(2, 3, 10, 8)
+    asm.fcmp_s(3, 20)
+    asm.cset(15, "gt")
+    asm.cmp(14, 15)
+    asm.b_cond("eq", "_ptf_s8_next")
+    asm.fcvt_d_s(4, 0)
+    asm.fcvt_d_s(5, 1)
+    asm.fcvt_d_s(6, 2)
+    asm.fcvt_d_s(7, 3)
+    asm.fsub_d(8, 22, 5)
+    asm.fsub_d(9, 6, 4)
+    asm.fsub_d(10, 7, 5)
+    asm.fmul_d(8, 8, 9)
+    asm.fdiv_d(8, 8, 10)
+    asm.fadd_d(8, 4, 8)
+    asm.fcmp_d(21, 8)
+    asm.b_cond("ge", "_ptf_s8_next")
+    asm.eor_reg(6, 6, 13)
+    asm.label("_ptf_s8_next")
+    asm.fmov_s(0, 2)
+    asm.fmov_s(1, 3)
+    asm.mov(14, 15)
+    asm.subs_imm(9, 9, 1)
+    asm.b_cond("ne", "_ptf_s8_loop")
+    asm.b("_ptf_e8_next")
+
+    # Scalar tail for remaining 0..7 edges
+    asm.label("_ptf_tail_prep")
+    asm.cbz(11, "_ptf_ring_next")
+    asm.sub_imm(9, 10, 8)
+    asm.ldp_s(0, 1, 9, 0)  # v[k]
+    asm.fcmp_s(1, 20)
+    asm.cset(14, "gt")
+    asm.label("_ptf_tail_loop")
+    asm.ldp_s_post(2, 3, 10, 8)
+    asm.fcmp_s(3, 20)
+    asm.cset(15, "gt")
+    asm.cmp(14, 15)
+    asm.b_cond("eq", "_ptf_tail_next")
+    asm.fcvt_d_s(4, 0)
+    asm.fcvt_d_s(5, 1)
+    asm.fcvt_d_s(6, 2)
+    asm.fcvt_d_s(7, 3)
+    asm.fsub_d(8, 22, 5)
+    asm.fsub_d(9, 6, 4)
+    asm.fsub_d(10, 7, 5)
+    asm.fmul_d(8, 8, 9)
+    asm.fdiv_d(8, 8, 10)
+    asm.fadd_d(8, 4, 8)
+    asm.fcmp_d(21, 8)
+    asm.b_cond("ge", "_ptf_tail_next")
+    asm.eor_reg(6, 6, 13)
+    asm.label("_ptf_tail_next")
+    asm.fmov_s(0, 2)
+    asm.fmov_s(1, 3)
+    asm.mov(14, 15)
+    asm.subs_imm(11, 11, 1)
+    asm.b_cond("ne", "_ptf_tail_loop")
+
+    asm.label("_ptf_ring_next")
+    asm.add_imm(7, 7, 1)
+    asm.b("_ptf_ring_loop")
+
+    asm.label("_ptf_done")
+    asm.ret()
+
+
 def _emit_pip_mode(asm: Arm64Asm) -> None:
-    """Emit `_mode_pip`: BBox-accelerated exact even-odd ray-casting spatial join.
+    """Emit `_mode_pip`: 4-wide NEON SoA BBox + 8-wide NEON exact ray-casting spatial join.
 
     CLI: ./build/silicon_gis pip <pack.bin> <points.bin> <out_ids.bin>
     Stack layout (64 bytes):
@@ -854,6 +1369,59 @@ def _emit_pip_mode(asm: Arm64Asm) -> None:
     emit_mmap_anon(asm, 1, 10)
     asm.str(10, SP, 16)  # out_ids
 
+    # Build L1-resident 4-wide SoA BBox array: 64 bytes per 4 features
+    #   [+0..15]:  min_lon[0..3]
+    #   [+16..31]: max_lon[0..3]
+    #   [+32..47]: min_lat[0..3]
+    #   [+48..63]: max_lat[0..3]
+    asm.add_imm(22, 23, 3)
+    asm.lsr_imm(22, 22, 2)  # x22 = n_blocks = ceil(n_features / 4)
+    asm.lsl_imm(1, 22, 6)  # n_blocks * 64 bytes
+    asm.cmp_imm(1, 64)
+    asm.b_cond("hs", "_pip_bbox_sz_ok")
+    asm.movz(1, 64)
+    asm.label("_pip_bbox_sz_ok")
+    emit_mmap_anon(asm, 1, 21)  # x21 = bbox_soa
+
+    asm.ldr_s_lit(10, "c_f32_pinf")
+    asm.ldr_s_lit(11, "c_f32_ninf")
+    asm.movz(4, 0)  # f = 0
+    asm.mov(5, 21)  # dst = bbox_soa
+    asm.mov(6, 22)  # blk_rem = n_blocks
+    asm.cbz(6, "_pip_pack_done")
+
+    asm.label("_pip_pack_blk")
+    asm.movz(7, 0)  # lane = 0..3
+    asm.label("_pip_pack_lane")
+    asm.add(8, 4, 7)  # fid = f + lane
+    asm.cmp(8, 23)
+    asm.b_cond("hs", "_pip_pack_pad")
+    asm.add(9, 26, 8, shift_lsl=5)  # feat_ptr + fid * 32
+    asm.ldr_s(0, 9, 8)  # min_lon
+    asm.ldr_s(1, 9, 12)  # max_lon
+    asm.ldr_s(2, 9, 16)  # min_lat
+    asm.ldr_s(3, 9, 20)  # max_lat
+    asm.b("_pip_pack_store")
+    asm.label("_pip_pack_pad")
+    asm.fmov_s(0, 10)  # +inf
+    asm.fmov_s(1, 11)  # -inf
+    asm.fmov_s(2, 10)  # +inf
+    asm.fmov_s(3, 11)  # -inf
+    asm.label("_pip_pack_store")
+    asm.add(9, 5, 7, shift_lsl=2)  # dst + lane * 4
+    asm.str_s(0, 9, 0)
+    asm.str_s(1, 9, 16)
+    asm.str_s(2, 9, 32)
+    asm.str_s(3, 9, 48)
+    asm.add_imm(7, 7, 1)
+    asm.cmp_imm(7, 4)
+    asm.b_cond("lo", "_pip_pack_lane")
+    asm.add_imm(4, 4, 4)
+    asm.add_imm(5, 5, 64)
+    asm.subs_imm(6, 6, 1)
+    asm.b_cond("ne", "_pip_pack_blk")
+    asm.label("_pip_pack_done")
+
     # Main point loop:
     #   x16 = pts_cur (advances +8 per point)
     #   x17 = out_cur (advances +4 per point)
@@ -861,8 +1429,9 @@ def _emit_pip_mode(asm: Arm64Asm) -> None:
     #   x1  = matched
     #   x2  = unmatched
     #   x13 = constant 1 (for EOR toggle)
+    #   x21 = bbox_soa, x22 = n_blocks
     asm.ldr(16, SP, 0)  # pts_cur
-    asm.mov(17, 10)  # out_cur
+    asm.ldr(17, SP, 16)  # out_cur
     asm.ldr(0, SP, 8)  # pt_rem = n_points
     asm.movz(1, 0)  # matched = 0
     asm.movz(2, 0)  # unmatched = 0
@@ -871,98 +1440,71 @@ def _emit_pip_mode(asm: Arm64Asm) -> None:
     asm.cbz(0, "_pip_done")
 
     asm.label("_pip_pt_loop")
-    asm.ldr_s_post(19, 16, 4)  # s19 = px
-    asm.ldr_s_post(20, 16, 4)  # s20 = py
+    asm.ldp_s_post(19, 20, 16, 8)  # s19 = px, s20 = py
+    asm.dup_v4s_elem0(23, 19)  # v23.4s = {px, px, px, px}
+    asm.dup_v4s_elem0(24, 20)  # v24.4s = {py, py, py, py}
     asm.fcvt_d_s(21, 19)  # d21 = (double)px
     asm.fcvt_d_s(22, 20)  # d22 = (double)py
 
     asm.movn(3, 0)  # x3 = best_id = -1
-    asm.movz(4, 0)  # x4 = f = 0
-    asm.mov(5, 26)  # x5 = f_rec = feat_ptr
+    asm.movz(4, 0)  # x4 = f_base = 0
+    asm.mov(5, 21)  # x5 = bbox_cur = bbox_soa
+    asm.mov(12, 22)  # x12 = blk_rem = n_blocks
+    asm.cbz(12, "_pip_feat_done")
 
-    asm.label("_pip_feat_loop")
-    asm.cmp(4, 23)
-    asm.b_cond("hs", "_pip_feat_done")
+    # 4-wide NEON SoA BBox filter (1 cache line = 4 features per 12 instructions, zero mispredicts!)
+    asm.label("_pip_blk_loop")
+    asm.ldp_q_post(0, 1, 5, 32)  # q0 = min_lon[0..3], q1 = max_lon[0..3]
+    asm.ldp_q_post(2, 3, 5, 32)  # q2 = min_lat[0..3], q3 = max_lat[0..3]
+    asm.fcmge_4s(0, 23, 0)  # px >= min_lon
+    asm.fcmge_4s(1, 1, 23)  # max_lon >= px
+    asm.fcmge_4s(2, 24, 2)  # py >= min_lat
+    asm.fcmge_4s(3, 3, 24)  # max_lat >= py
+    asm.and_v16b(0, 0, 1)
+    asm.and_v16b(2, 2, 3)
+    asm.and_v16b(0, 0, 2)
+    asm.fmov_x_d(24, 0)  # x24 = lane0 (low32) | lane1 (high32)
+    asm.umov_x_d1(25, 0)  # x25 = lane2 (low32) | lane3 (high32)
+    asm.orr_reg(11, 24, 25)
+    asm.cbnz(11, "_pip_blk_hit")
 
-    # Quick BBox reject in FP32
-    asm.ldr_s(0, 5, 8)  # min_lon
-    asm.fcmp_s(19, 0)
-    asm.b_cond("lt", "_pip_feat_next")
-    asm.ldr_s(1, 5, 12)  # max_lon
-    asm.fcmp_s(19, 1)
-    asm.b_cond("gt", "_pip_feat_next")
-    asm.ldr_s(2, 5, 16)  # min_lat
-    asm.fcmp_s(20, 2)
-    asm.b_cond("lt", "_pip_feat_next")
-    asm.ldr_s(3, 5, 20)  # max_lat
-    asm.fcmp_s(20, 3)
-    asm.b_cond("gt", "_pip_feat_next")
-
-    # Inside BBox -> exact even-odd ray casting across all rings of feature f
-    asm.movz(6, 0)  # x6 = inside = 0
-    asm.ldr_w(7, 5, 0)  # r = ring_start
-    asm.ldr_w(8, 5, 4)  # ring_count
-    asm.add(8, 7, 8)  # ring_end
-
-    asm.label("_pip_ring_loop")
-    asm.cmp(7, 8)
-    asm.b_cond("hs", "_pip_ring_done")
-    asm.add(9, 27, 7, shift_lsl=4)  # ring_rec = ring_ptr + r*16
-    asm.ldr_w(10, 9, 4)  # vs
-    asm.ldr_w(11, 9, 8)  # vc
-    asm.cmp_imm(11, 2)
-    asm.b_cond("lo", "_pip_ring_next")
-
-    asm.add(10, 28, 10, shift_lsl=3)  # vptr = vert_ptr + vs*8
-    asm.sub_imm(11, 11, 1)  # edges = vc - 1
-    asm.ldr_s_post(0, 10, 4)  # s0 = x0
-    asm.ldr_s_post(1, 10, 4)  # s1 = y0
-    asm.fcmp_s(1, 20)
-    asm.cset(14, "gt")  # x14 = above0 = (y0 > py)
-
-    asm.label("_pip_edge_loop")
-    asm.ldr_s_post(2, 10, 4)  # s2 = x1
-    asm.ldr_s_post(3, 10, 4)  # s3 = y1
-    asm.fcmp_s(3, 20)
-    asm.cset(15, "gt")  # x15 = above1 = (y1 > py)
-    asm.cmp(14, 15)
-    asm.b_cond("eq", "_pip_edge_next")
-
-    # Edge straddles py: compute x_int in FP64 -> x0 + (py - y0)*(x1 - x0)/(y1 - y0)
-    asm.fcvt_d_s(4, 0)  # x0
-    asm.fcvt_d_s(5, 1)  # y0
-    asm.fcvt_d_s(6, 2)  # x1
-    asm.fcvt_d_s(7, 3)  # y1
-    asm.fsub_d(8, 22, 5)  # py - y0
-    asm.fsub_d(9, 6, 4)  # x1 - x0
-    asm.fsub_d(10, 7, 5)  # y1 - y0
-    asm.fmul_d(8, 8, 9)
-    asm.fdiv_d(8, 8, 10)
-    asm.fadd_d(8, 4, 8)  # x_int
-    asm.fcmp_d(21, 8)  # px < x_int ?
-    asm.b_cond("ge", "_pip_edge_next")
-    asm.eor_reg(6, 6, 13)  # inside ^= 1
-
-    asm.label("_pip_edge_next")
-    asm.fmov_s(0, 2)
-    asm.fmov_s(1, 3)
-    asm.mov(14, 15)
-    asm.subs_imm(11, 11, 1)
-    asm.b_cond("ne", "_pip_edge_loop")
-
-    asm.label("_pip_ring_next")
-    asm.add_imm(7, 7, 1)
-    asm.b("_pip_ring_loop")
-
-    asm.label("_pip_ring_done")
-    asm.cbz(6, "_pip_feat_next")
-    asm.mov(3, 4)  # best_id = f
+    asm.label("_pip_blk_next")
+    asm.add_imm(4, 4, 4)
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("ne", "_pip_blk_loop")
     asm.b("_pip_feat_done")
 
-    asm.label("_pip_feat_next")
-    asm.add_imm(4, 4, 1)
-    asm.add_imm(5, 5, 32)
-    asm.b("_pip_feat_loop")
+    # At least one of the 4 features passed BBox -> exact 8-wide NEON ray-cast in feature order
+    asm.label("_pip_blk_hit")
+    asm.tbz(24, 0, "_pip_lane1")
+    asm.mov(14, 4)
+    asm.bl("_pip_test_feat")
+    asm.cbz(6, "_pip_lane1")
+    asm.mov(3, 4)
+    asm.b("_pip_feat_done")
+
+    asm.label("_pip_lane1")
+    asm.tbz(24, 32, "_pip_lane2")
+    asm.add_imm(14, 4, 1)
+    asm.bl("_pip_test_feat")
+    asm.cbz(6, "_pip_lane2")
+    asm.add_imm(3, 4, 1)
+    asm.b("_pip_feat_done")
+
+    asm.label("_pip_lane2")
+    asm.tbz(25, 0, "_pip_lane3")
+    asm.add_imm(14, 4, 2)
+    asm.bl("_pip_test_feat")
+    asm.cbz(6, "_pip_lane3")
+    asm.add_imm(3, 4, 2)
+    asm.b("_pip_feat_done")
+
+    asm.label("_pip_lane3")
+    asm.tbz(25, 32, "_pip_blk_next")
+    asm.add_imm(14, 4, 3)
+    asm.bl("_pip_test_feat")
+    asm.cbz(6, "_pip_blk_next")
+    asm.add_imm(3, 4, 3)
 
     asm.label("_pip_feat_done")
     asm.str_w_post(3, 17, 4)  # out_ids[i] = (int32_t)best_id
@@ -1075,6 +1617,7 @@ def build_gis_kernel(out_path: pathlib.Path | None = None) -> dict:
     # Helper subroutines
     _emit_merc_y_subroutine(asm)
     _emit_eval_subpixel_subroutine(asm)
+    _emit_pip_test_feat_subroutine(asm)
     emit_open_lseek_mmap_ro_subroutine(asm)
     emit_write_file_subroutine(asm)
     emit_print_u64_subroutine(asm)

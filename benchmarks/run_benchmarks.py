@@ -20,6 +20,8 @@ DATA_DIR = ROOT / "data"
 BUILD_DIR = ROOT / "build"
 SILICON_BIN = BUILD_DIR / "silicon_gis"
 C_BIN = BUILD_DIR / "c_gis"
+C_MT_BIN = BUILD_DIR / "c_gis_mt"
+METAL_BIN = BUILD_DIR / "metal_gis"
 GP_SCRIPT = ROOT / "baselines" / "python" / "bench_geopandas.py"
 OUT_JSON = ROOT / "benchmarks" / "results_apple_m5.json"
 
@@ -167,6 +169,8 @@ def main() -> int:
     args = parser.parse_args()
 
     has_silicon = SILICON_BIN.is_file()
+    has_c_mt = C_MT_BIN.is_file()
+    has_metal = METAL_BIN.is_file()
     if args.require_silicon and not has_silicon:
         raise FileNotFoundError(f"missing {SILICON_BIN}")
     if not C_BIN.is_file():
@@ -192,6 +196,8 @@ def main() -> int:
         "binaries": {
             "raw_arm64_bytes": SILICON_BIN.stat().st_size if has_silicon else None,
             "matched_c_o3_bytes": C_BIN.stat().st_size,
+            "c_o3_mt_bytes": C_MT_BIN.stat().st_size if has_c_mt else None,
+            "metal_gpu_bytes": METAL_BIN.stat().st_size if has_metal else None,
         },
         "methodology": {
             "warmup": args.warmup,
@@ -257,6 +263,41 @@ def main() -> int:
             else:
                 entry["engines"]["raw_arm64"] = None
 
+            if has_c_mt:
+                mt_ppm = tmp_dir / f"{name}_cmt.ppm"
+                mt_res = run_timed([str(C_MT_BIN), "render", str(pack_path), str(mt_ppm)], args.warmup, args.repeats)
+                entry["engines"]["c_o3_10t"] = mt_res
+                entry["parity"]["c_mt_vs_c"] = pixel_parity(mt_ppm, c_ppm)
+                pm = entry["parity"]["c_mt_vs_c"]
+                print(
+                    f"  c_o3_10t         : {mt_res['median_ms']:8.2f} ms | RSS {mt_res['peak_rss_mib']} MiB "
+                    f"| exact={pm.get('pct_exact_pixels')}% max_diff={pm.get('max_pixel_diff')}"
+                )
+            else:
+                entry["engines"]["c_o3_10t"] = None
+
+            if has_metal:
+                m_ppm = tmp_dir / f"{name}_metal.ppm"
+                m_res = run_timed([str(METAL_BIN), "render", str(pack_path), str(m_ppm)], args.warmup, args.repeats)
+                m_bench = subprocess.run(
+                    [str(METAL_BIN), "--bench", "render", str(pack_path), str(m_ppm)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                kv = dict(re.findall(r"([A-Z0-9_]+)=([0-9.]+)", m_bench.stdout))
+                m_res["gpu_ms"] = float(kv["GPU_MS"]) if "GPU_MS" in kv else None
+                m_res["hot_ms"] = float(kv["HOT_RENDER_MS"]) if "HOT_RENDER_MS" in kv else None
+                entry["engines"]["metal_gpu"] = m_res
+                entry["parity"]["metal_vs_c"] = pixel_parity(m_ppm, c_ppm)
+                pm2 = entry["parity"]["metal_vs_c"]
+                print(
+                    f"  metal_gpu        : {m_res['median_ms']:8.2f} ms CLI | hot={m_res.get('hot_ms')} ms "
+                    f"(GPU={m_res.get('gpu_ms')} ms) | exact={pm2.get('pct_exact_pixels')}% max_diff={pm2.get('max_pixel_diff')}"
+                )
+            else:
+                entry["engines"]["metal_gpu"] = None
+
             skip_gp = (name == "render_adm4_5160unions" and args.skip_gp_adm4) or not gj_path.is_file()
             if not skip_gp:
                 gp_png = tmp_dir / f"{name}_gp.png"
@@ -272,6 +313,8 @@ def main() -> int:
             speedups: dict[str, float] = {}
             c_ms = entry["engines"]["matched_c_o3"]["median_ms"]
             s_obj = entry["engines"].get("raw_arm64")
+            mt_obj = entry["engines"].get("c_o3_10t")
+            m_obj = entry["engines"].get("metal_gpu")
             g_obj = entry["engines"].get("geopandas_shapely")
             if s_obj and s_obj["median_ms"] > 0:
                 speedups["arm64_vs_c"] = round(c_ms / s_obj["median_ms"], 3)
@@ -279,6 +322,10 @@ def main() -> int:
                 speedups["arm64_vs_geopandas"] = round(g_obj["median_ms"] / s_obj["median_ms"], 2)
             if g_obj and c_ms > 0:
                 speedups["c_vs_geopandas"] = round(g_obj["median_ms"] / c_ms, 2)
+            if mt_obj and g_obj and mt_obj["median_ms"] > 0:
+                speedups["c_mt_vs_geopandas"] = round(g_obj["median_ms"] / mt_obj["median_ms"], 2)
+            if m_obj and g_obj and m_obj.get("hot_ms"):
+                speedups["metal_hot_vs_geopandas"] = round(g_obj["median_ms"] / m_obj["hot_ms"], 2)
             entry["speedups"] = speedups
             results["workloads"][name] = entry
 
@@ -314,6 +361,41 @@ def main() -> int:
             else:
                 entry["engines"]["raw_arm64"] = None
 
+            if has_c_mt:
+                mt_ids = tmp_dir / f"{name}_cmt.bin"
+                mt_res = run_timed([str(C_MT_BIN), "pip", str(pack_path), str(pts_bin), str(mt_ids)], args.warmup, args.repeats)
+                entry["engines"]["c_o3_10t"] = mt_res
+                entry["parity"]["c_mt_vs_c"] = pip_parity(mt_ids, c_ids)
+                pm = entry["parity"]["c_mt_vs_c"]
+                print(
+                    f"  c_o3_10t         : {mt_res['median_ms']:8.2f} ms | RSS {mt_res['peak_rss_mib']} MiB "
+                    f"| vs_c={pm.get('exact_match_pct')}% ({pm.get('mismatches')} diff)"
+                )
+            else:
+                entry["engines"]["c_o3_10t"] = None
+
+            if has_metal:
+                m_ids = tmp_dir / f"{name}_metal.bin"
+                m_res = run_timed([str(METAL_BIN), "pip", str(pack_path), str(pts_bin), str(m_ids)], args.warmup, args.repeats)
+                m_bench = subprocess.run(
+                    [str(METAL_BIN), "--bench", "pip", str(pack_path), str(pts_bin), str(m_ids)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                kv = dict(re.findall(r"([A-Z0-9_]+)=([0-9.]+)", m_bench.stdout))
+                m_res["gpu_ms"] = float(kv["GPU_MS"]) if "GPU_MS" in kv else None
+                m_res["hot_ms"] = float(kv["HOT_PIP_MS"]) if "HOT_PIP_MS" in kv else None
+                entry["engines"]["metal_gpu"] = m_res
+                entry["parity"]["metal_vs_c"] = pip_parity(m_ids, c_ids)
+                pm2 = entry["parity"]["metal_vs_c"]
+                print(
+                    f"  metal_gpu        : {m_res['median_ms']:8.2f} ms CLI | hot={m_res.get('hot_ms')} ms "
+                    f"(GPU={m_res.get('gpu_ms')} ms) | vs_c={pm2.get('exact_match_pct')}% ({pm2.get('mismatches')} diff)"
+                )
+            else:
+                entry["engines"]["metal_gpu"] = None
+
             if gj_path.is_file():
                 gp_ids = tmp_dir / f"{name}_gp.bin"
                 gp_res = run_timed(
@@ -336,6 +418,8 @@ def main() -> int:
             speedups = {}
             c_ms = entry["engines"]["matched_c_o3"]["median_ms"]
             s_obj = entry["engines"].get("raw_arm64")
+            mt_obj = entry["engines"].get("c_o3_10t")
+            m_obj = entry["engines"].get("metal_gpu")
             g_obj = entry["engines"].get("geopandas_shapely")
             if s_obj and s_obj["median_ms"] > 0:
                 speedups["arm64_vs_c"] = round(c_ms / s_obj["median_ms"], 3)
@@ -343,6 +427,10 @@ def main() -> int:
                 speedups["arm64_vs_geopandas"] = round(g_obj["median_ms"] / s_obj["median_ms"], 2)
             if g_obj and c_ms > 0:
                 speedups["c_vs_geopandas"] = round(g_obj["median_ms"] / c_ms, 2)
+            if mt_obj and g_obj and mt_obj["median_ms"] > 0:
+                speedups["c_mt_vs_geopandas"] = round(g_obj["median_ms"] / mt_obj["median_ms"], 2)
+            if m_obj and g_obj and m_obj.get("hot_ms"):
+                speedups["metal_hot_vs_geopandas"] = round(g_obj["median_ms"] / m_obj["hot_ms"], 2)
             entry["speedups"] = speedups
             results["workloads"][name] = entry
 

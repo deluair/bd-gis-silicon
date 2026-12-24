@@ -1,6 +1,6 @@
 {
   "schema_version": "bd-gis-silicon-bench-v1.0",
-  "timestamp_utc": "2026-12-24T04:49:06Z",
+  "timestamp_utc": "2026-12-24T05:13:57Z",
   "machine": {
     "chip": "Apple M5",
     "mem_gib": 24.0,
@@ -9,7 +9,9 @@
   },
   "binaries": {
     "raw_arm64_bytes": 16632,
-    "matched_c_o3_bytes": 34488
+    "matched_c_o3_bytes": 34488,
+    "c_o3_mt_bytes": 52088,
+    "metal_gpu_bytes": 74648
   },
   "methodology": {
     "warmup": 1,
@@ -30,46 +32,78 @@
       "output_resolution": "1600x2000",
       "engines": {
         "matched_c_o3": {
-          "median_ms": 15.256,
-          "min_ms": 15.077,
-          "max_ms": 15.449,
+          "median_ms": 15.323,
+          "min_ms": 15.095,
+          "max_ms": 15.405,
           "runs_ms": [
-            15.22,
-            15.449,
-            15.077,
-            15.256,
-            15.288
+            15.197,
+            15.323,
+            15.405,
+            15.328,
+            15.095
           ],
           "peak_rss_bytes": 37208064,
           "peak_rss_mib": 35.48,
           "stdout": ""
         },
         "raw_arm64": {
-          "median_ms": 25.167,
-          "min_ms": 24.478,
-          "max_ms": 25.27,
+          "median_ms": 9.345,
+          "min_ms": 9.186,
+          "max_ms": 9.943,
           "runs_ms": [
-            24.478,
-            25.27,
-            25.167,
-            24.684,
-            25.169
+            9.943,
+            9.286,
+            9.345,
+            9.433,
+            9.186
           ],
-          "peak_rss_bytes": 37240832,
-          "peak_rss_mib": 35.52,
+          "peak_rss_bytes": 37011456,
+          "peak_rss_mib": 35.3,
           "stdout": "MODE=render\nN_FEATURES=64\nN_RINGS=399\nN_VERTICES=36053\nWIDTH=1600\nHEIGHT=2000\nLAND_PIXELS=1061791\nBORDER_PIXELS=50850\nAREA_KM2=140213.295423702"
         },
-        "geopandas_shapely": {
-          "median_ms": 419.432,
-          "min_ms": 418.842,
-          "max_ms": 437.395,
+        "c_o3_10t": {
+          "median_ms": 6.923,
+          "min_ms": 6.813,
+          "max_ms": 7.076,
           "runs_ms": [
-            437.395,
-            418.842,
-            419.432
+            7.076,
+            6.974,
+            6.923,
+            6.915,
+            6.813
           ],
-          "peak_rss_bytes": 163561472,
-          "peak_rss_mib": 155.98,
+          "peak_rss_bytes": 37519360,
+          "peak_rss_mib": 35.78,
+          "stdout": ""
+        },
+        "metal_gpu": {
+          "median_ms": 28.525,
+          "min_ms": 28.284,
+          "max_ms": 28.701,
+          "runs_ms": [
+            28.701,
+            28.625,
+            28.323,
+            28.284,
+            28.525
+          ],
+          "peak_rss_bytes": 46792704,
+          "peak_rss_mib": 44.62,
+          "stdout": "MODE=render\nDEVICE=Apple M5\nN_FEATURES=64\nN_RINGS=399\nN_VERTICES=36053\nGPU_PROJ_MS=0.021\nCPU_RASTER_MS=1.617\nGPU_SSAA_MS=1.279\nGPU_MS=1.300\nWALL_MS=22.272",
+          "gpu_ms": 1.234,
+          "hot_ms": 2.922
+        },
+        "geopandas_shapely": {
+          "median_ms": 423.055,
+          "min_ms": 420.545,
+          "max_ms": 423.505,
+          "runs_ms": [
+            423.055,
+            420.545,
+            423.505
+          ],
+          "peak_rss_bytes": 163364864,
+          "peak_rss_mib": 155.8,
           "stdout": ""
         }
       },
@@ -83,12 +117,34 @@
           "exact_pixels": 3200000,
           "total_pixels": 3200000,
           "pct_exact_pixels": 100.0
+        },
+        "c_mt_vs_c": {
+          "shape_match": true,
+          "width": 1600,
+          "height": 2000,
+          "max_pixel_diff": 0,
+          "mean_abs_diff": 0.0,
+          "exact_pixels": 3200000,
+          "total_pixels": 3200000,
+          "pct_exact_pixels": 100.0
+        },
+        "metal_vs_c": {
+          "shape_match": true,
+          "width": 1600,
+          "height": 2000,
+          "max_pixel_diff": 0,
+          "mean_abs_diff": 0.0,
+          "exact_pixels": 3200000,
+          "total_pixels": 3200000,
+          "pct_exact_pixels": 100.0
         }
       },
       "speedups": {
-        "arm64_vs_c": 0.606,
-        "arm64_vs_geopandas": 16.67,
-        "c_vs_geopandas": 27.49
+        "arm64_vs_c": 1.64,
+        "arm64_vs_geopandas": 45.27,
+        "c_vs_geopandas": 27.61,
+        "c_mt_vs_geopandas": 61.11,
+        "metal_hot_vs_geopandas": 144.78
       }
     },
     "render_adm3_544upazilas": {
@@ -100,114 +156,78 @@
       "output_resolution": "1600x2000",
       "engines": {
         "matched_c_o3": {
-          "median_ms": 17.018,
-          "min_ms": 16.793,
-          "max_ms": 17.115,
+          "median_ms": 17.503,
+          "min_ms": 17.206,
+          "max_ms": 17.858,
           "runs_ms": [
-            17.115,
-            17.018,
-            16.948,
-            16.793,
-            17.044
+            17.858,
+            17.503,
+            17.429,
+            17.206,
+            17.595
           ],
           "peak_rss_bytes": 37486592,
           "peak_rss_mib": 35.75,
           "stdout": ""
         },
         "raw_arm64": {
-          "median_ms": 23.511,
-          "min_ms": 23.396,
-          "max_ms": 23.585,
+          "median_ms": 11.995,
+          "min_ms": 11.821,
+          "max_ms": 12.15,
           "runs_ms": [
-            23.461,
-            23.511,
-            23.585,
-            23.561,
-            23.396
+            11.903,
+            11.821,
+            12.092,
+            11.995,
+            12.15
           ],
-          "peak_rss_bytes": 37912576,
-          "peak_rss_mib": 36.16,
+          "peak_rss_bytes": 37355520,
+          "peak_rss_mib": 35.62,
           "stdout": "MODE=render\nN_FEATURES=544\nN_RINGS=955\nN_VERTICES=76976\nWIDTH=1600\nHEIGHT=2000\nLAND_PIXELS=1061791\nBORDER_PIXELS=93660\nAREA_KM2=140295.424532421"
         },
-        "geopandas_shapely": {
-          "median_ms": 469.84,
-          "min_ms": 469.254,
-          "max_ms": 472.017,
+        "c_o3_10t": {
+          "median_ms": 6.931,
+          "min_ms": 6.708,
+          "max_ms": 7.327,
           "runs_ms": [
-            469.254,
-            469.84,
-            472.017
+            7.327,
+            7.021,
+            6.931,
+            6.788,
+            6.708
           ],
-          "peak_rss_bytes": 171524096,
-          "peak_rss_mib": 163.58,
-          "stdout": ""
-        }
-      },
-      "parity": {
-        "arm64_vs_c": {
-          "shape_match": true,
-          "width": 1600,
-          "height": 2000,
-          "max_pixel_diff": 26,
-          "mean_abs_diff": 1.1e-05,
-          "exact_pixels": 3199998,
-          "total_pixels": 3200000,
-          "pct_exact_pixels": 99.99994
-        }
-      },
-      "speedups": {
-        "arm64_vs_c": 0.724,
-        "arm64_vs_geopandas": 19.98,
-        "c_vs_geopandas": 27.61
-      }
-    },
-    "render_adm4_5160unions": {
-      "kind": "render",
-      "pack_file": "data/bd_adm4_5160unions.bin",
-      "n_features": 5160,
-      "n_rings": 5747,
-      "n_vertices": 3101612,
-      "output_resolution": "1600x2000",
-      "engines": {
-        "matched_c_o3": {
-          "median_ms": 34.691,
-          "min_ms": 34.435,
-          "max_ms": 35.201,
-          "runs_ms": [
-            35.201,
-            34.827,
-            34.51,
-            34.691,
-            34.435
-          ],
-          "peak_rss_bytes": 61882368,
-          "peak_rss_mib": 59.02,
+          "peak_rss_bytes": 37879808,
+          "peak_rss_mib": 36.12,
           "stdout": ""
         },
-        "raw_arm64": {
-          "median_ms": 59.721,
-          "min_ms": 59.009,
-          "max_ms": 62.677,
+        "metal_gpu": {
+          "median_ms": 28.71,
+          "min_ms": 28.296,
+          "max_ms": 28.912,
           "runs_ms": [
-            59.721,
-            59.695,
-            59.009,
-            59.792,
-            62.677
+            28.908,
+            28.912,
+            28.71,
+            28.296,
+            28.343
           ],
-          "peak_rss_bytes": 86540288,
-          "peak_rss_mib": 82.53,
-          "stdout": "MODE=render\nN_FEATURES=5160\nN_RINGS=5747\nN_VERTICES=3101612\nWIDTH=1600\nHEIGHT=2000\nLAND_PIXELS=1070866\nBORDER_PIXELS=76020\nAREA_KM2=139991.473678047"
+          "peak_rss_bytes": 47775744,
+          "peak_rss_mib": 45.56,
+          "stdout": "MODE=render\nDEVICE=Apple M5\nN_FEATURES=544\nN_RINGS=955\nN_VERTICES=76976\nGPU_PROJ_MS=0.022\nCPU_RASTER_MS=1.833\nGPU_SSAA_MS=0.939\nGPU_MS=0.961\nWALL_MS=22.260",
+          "gpu_ms": 0.513,
+          "hot_ms": 1.895
         },
         "geopandas_shapely": {
-          "median_ms": 1648.847,
-          "min_ms": 1648.847,
-          "max_ms": 1648.847,
+          "median_ms": 470.637,
+          "min_ms": 469.368,
+          "max_ms": 470.72,
           "runs_ms": [
-            1648.847
+            469.368,
+            470.637,
+            470.72
           ],
-          "peak_rss_bytes": 741556224,
-          "peak_rss_mib": 707.2,
+          "peak_rss_bytes": 171573248,
+          "peak_rss_mib": 163.62,
           "stdout": ""
         }
       },
@@ -221,12 +241,156 @@
           "exact_pixels": 3200000,
           "total_pixels": 3200000,
           "pct_exact_pixels": 100.0
+        },
+        "c_mt_vs_c": {
+          "shape_match": true,
+          "width": 1600,
+          "height": 2000,
+          "max_pixel_diff": 0,
+          "mean_abs_diff": 0.0,
+          "exact_pixels": 3200000,
+          "total_pixels": 3200000,
+          "pct_exact_pixels": 100.0
+        },
+        "metal_vs_c": {
+          "shape_match": true,
+          "width": 1600,
+          "height": 2000,
+          "max_pixel_diff": 0,
+          "mean_abs_diff": 0.0,
+          "exact_pixels": 3200000,
+          "total_pixels": 3200000,
+          "pct_exact_pixels": 100.0
         }
       },
       "speedups": {
-        "arm64_vs_c": 0.581,
-        "arm64_vs_geopandas": 27.61,
-        "c_vs_geopandas": 47.53
+        "arm64_vs_c": 1.459,
+        "arm64_vs_geopandas": 39.24,
+        "c_vs_geopandas": 26.89,
+        "c_mt_vs_geopandas": 67.9,
+        "metal_hot_vs_geopandas": 248.36
+      }
+    },
+    "render_adm4_5160unions": {
+      "kind": "render",
+      "pack_file": "data/bd_adm4_5160unions.bin",
+      "n_features": 5160,
+      "n_rings": 5747,
+      "n_vertices": 3101612,
+      "output_resolution": "1600x2000",
+      "engines": {
+        "matched_c_o3": {
+          "median_ms": 34.908,
+          "min_ms": 34.202,
+          "max_ms": 34.956,
+          "runs_ms": [
+            34.927,
+            34.894,
+            34.956,
+            34.908,
+            34.202
+          ],
+          "peak_rss_bytes": 61882368,
+          "peak_rss_mib": 59.02,
+          "stdout": ""
+        },
+        "raw_arm64": {
+          "median_ms": 15.12,
+          "min_ms": 15.024,
+          "max_ms": 15.303,
+          "runs_ms": [
+            15.024,
+            15.303,
+            15.05,
+            15.128,
+            15.12
+          ],
+          "peak_rss_bytes": 61833216,
+          "peak_rss_mib": 58.97,
+          "stdout": "MODE=render\nN_FEATURES=5160\nN_RINGS=5747\nN_VERTICES=3101612\nWIDTH=1600\nHEIGHT=2000\nLAND_PIXELS=1070866\nBORDER_PIXELS=76020\nAREA_KM2=139991.473678047"
+        },
+        "c_o3_10t": {
+          "median_ms": 8.08,
+          "min_ms": 7.809,
+          "max_ms": 8.254,
+          "runs_ms": [
+            8.019,
+            8.08,
+            8.254,
+            8.172,
+            7.809
+          ],
+          "peak_rss_bytes": 62373888,
+          "peak_rss_mib": 59.48,
+          "stdout": ""
+        },
+        "metal_gpu": {
+          "median_ms": 34.429,
+          "min_ms": 34.036,
+          "max_ms": 34.935,
+          "runs_ms": [
+            34.429,
+            34.935,
+            34.44,
+            34.036,
+            34.174
+          ],
+          "peak_rss_bytes": 120684544,
+          "peak_rss_mib": 115.09,
+          "stdout": "MODE=render\nDEVICE=Apple M5\nN_FEATURES=5160\nN_RINGS=5747\nN_VERTICES=3101612\nGPU_PROJ_MS=1.428\nCPU_RASTER_MS=2.062\nGPU_SSAA_MS=1.392\nGPU_MS=2.820\nWALL_MS=27.658",
+          "gpu_ms": 2.223,
+          "hot_ms": 4.288
+        },
+        "geopandas_shapely": {
+          "median_ms": 1630.468,
+          "min_ms": 1630.468,
+          "max_ms": 1630.468,
+          "runs_ms": [
+            1630.468
+          ],
+          "peak_rss_bytes": 741687296,
+          "peak_rss_mib": 707.33,
+          "stdout": ""
+        }
+      },
+      "parity": {
+        "arm64_vs_c": {
+          "shape_match": true,
+          "width": 1600,
+          "height": 2000,
+          "max_pixel_diff": 0,
+          "mean_abs_diff": 0.0,
+          "exact_pixels": 3200000,
+          "total_pixels": 3200000,
+          "pct_exact_pixels": 100.0
+        },
+        "c_mt_vs_c": {
+          "shape_match": true,
+          "width": 1600,
+          "height": 2000,
+          "max_pixel_diff": 0,
+          "mean_abs_diff": 0.0,
+          "exact_pixels": 3200000,
+          "total_pixels": 3200000,
+          "pct_exact_pixels": 100.0
+        },
+        "metal_vs_c": {
+          "shape_match": true,
+          "width": 1600,
+          "height": 2000,
+          "max_pixel_diff": 0,
+          "mean_abs_diff": 0.0,
+          "exact_pixels": 3200000,
+          "total_pixels": 3200000,
+          "pct_exact_pixels": 100.0
+        }
+      },
+      "speedups": {
+        "arm64_vs_c": 2.309,
+        "arm64_vs_geopandas": 107.84,
+        "c_vs_geopandas": 46.71,
+        "c_mt_vs_geopandas": 201.79,
+        "metal_hot_vs_geopandas": 380.24
       }
     },
     "pip_adm2_100k": {
@@ -238,51 +402,101 @@
       "n_points": 100000,
       "engines": {
         "matched_c_o3": {
-          "median_ms": 33.859,
-          "min_ms": 33.277,
-          "max_ms": 34.002,
+          "median_ms": 33.668,
+          "min_ms": 33.583,
+          "max_ms": 33.993,
           "runs_ms": [
-            33.692,
-            33.859,
-            33.877,
-            34.002,
-            33.277
+            33.993,
+            33.583,
+            33.961,
+            33.668,
+            33.636
           ],
           "peak_rss_bytes": 3047424,
           "peak_rss_mib": 2.91,
           "stdout": "MATCHED_POINTS=44900 TOTAL_POINTS=100000"
         },
         "raw_arm64": {
-          "median_ms": 37.511,
-          "min_ms": 37.21,
-          "max_ms": 37.871,
+          "median_ms": 17.218,
+          "min_ms": 16.818,
+          "max_ms": 20.597,
           "runs_ms": [
-            37.871,
-            37.796,
-            37.511,
-            37.428,
-            37.21
+            20.597,
+            18.597,
+            17.218,
+            16.818,
+            17.19
           ],
           "peak_rss_bytes": 2949120,
           "peak_rss_mib": 2.81,
           "stdout": "MODE=pip\nN_FEATURES=64\nN_POINTS=100000\nMATCHED_POINTS=44900\nUNMATCHED_POINTS=55100"
         },
-        "geopandas_shapely": {
-          "median_ms": 417.911,
-          "min_ms": 416.376,
-          "max_ms": 418.462,
+        "c_o3_10t": {
+          "median_ms": 4.236,
+          "min_ms": 4.145,
+          "max_ms": 4.563,
           "runs_ms": [
-            418.462,
-            416.376,
-            417.911
+            4.563,
+            4.203,
+            4.145,
+            4.52,
+            4.236
           ],
-          "peak_rss_bytes": 165740544,
-          "peak_rss_mib": 158.06,
+          "peak_rss_bytes": 3276800,
+          "peak_rss_mib": 3.12,
+          "stdout": "MATCHED_POINTS=44900 TOTAL_POINTS=100000"
+        },
+        "metal_gpu": {
+          "median_ms": 27.53,
+          "min_ms": 23.784,
+          "max_ms": 29.793,
+          "runs_ms": [
+            29.075,
+            23.784,
+            27.488,
+            27.53,
+            29.793
+          ],
+          "peak_rss_bytes": 13008896,
+          "peak_rss_mib": 12.41,
+          "stdout": "MATCHED_POINTS=44900 TOTAL_POINTS=100000\nMODE=pip\nDEVICE=Apple M5\nGPU_MS=5.967\nWALL_MS=24.180",
+          "gpu_ms": 6.002,
+          "hot_ms": 6.514
+        },
+        "geopandas_shapely": {
+          "median_ms": 417.336,
+          "min_ms": 415.627,
+          "max_ms": 424.051,
+          "runs_ms": [
+            415.627,
+            417.336,
+            424.051
+          ],
+          "peak_rss_bytes": 165543936,
+          "peak_rss_mib": 157.88,
           "stdout": "MATCHED_POINTS=44901 TOTAL_POINTS=100000"
         }
       },
       "parity": {
         "arm64_vs_c": {
+          "shape_match": true,
+          "total_points": 100000,
+          "matched_a": 44900,
+          "matched_b": 44900,
+          "exact_matches": 100000,
+          "mismatches": 0,
+          "exact_match_pct": 100.0
+        },
+        "c_mt_vs_c": {
+          "shape_match": true,
+          "total_points": 100000,
+          "matched_a": 44900,
+          "matched_b": 44900,
+          "exact_matches": 100000,
+          "mismatches": 0,
+          "exact_match_pct": 100.0
+        },
+        "metal_vs_c": {
           "shape_match": true,
           "total_points": 100000,
           "matched_a": 44900,
@@ -311,9 +525,11 @@
         }
       },
       "speedups": {
-        "arm64_vs_c": 0.903,
-        "arm64_vs_geopandas": 11.14,
-        "c_vs_geopandas": 12.34
+        "arm64_vs_c": 1.955,
+        "arm64_vs_geopandas": 24.24,
+        "c_vs_geopandas": 12.4,
+        "c_mt_vs_geopandas": 98.52,
+        "metal_hot_vs_geopandas": 64.07
       }
     },
     "pip_adm3_100k": {
@@ -325,51 +541,101 @@
       "n_points": 100000,
       "engines": {
         "matched_c_o3": {
-          "median_ms": 59.299,
-          "min_ms": 58.104,
-          "max_ms": 60.734,
+          "median_ms": 61.513,
+          "min_ms": 60.357,
+          "max_ms": 68.526,
           "runs_ms": [
-            59.299,
-            58.361,
-            58.104,
-            59.565,
-            60.734
+            68.526,
+            61.513,
+            61.072,
+            64.723,
+            60.357
           ],
           "peak_rss_bytes": 3391488,
           "peak_rss_mib": 3.23,
           "stdout": "MATCHED_POINTS=44900 TOTAL_POINTS=100000"
         },
         "raw_arm64": {
-          "median_ms": 69.902,
-          "min_ms": 69.254,
-          "max_ms": 70.686,
+          "median_ms": 18.077,
+          "min_ms": 17.174,
+          "max_ms": 18.961,
           "runs_ms": [
-            70.686,
-            70.268,
-            69.254,
-            69.902,
-            69.639
+            18.12,
+            18.961,
+            18.077,
+            17.465,
+            17.174
           ],
           "peak_rss_bytes": 3293184,
           "peak_rss_mib": 3.14,
           "stdout": "MODE=pip\nN_FEATURES=544\nN_POINTS=100000\nMATCHED_POINTS=44900\nUNMATCHED_POINTS=55100"
         },
-        "geopandas_shapely": {
-          "median_ms": 401.323,
-          "min_ms": 400.442,
-          "max_ms": 402.648,
+        "c_o3_10t": {
+          "median_ms": 4.256,
+          "min_ms": 4.19,
+          "max_ms": 4.372,
           "runs_ms": [
-            400.442,
-            401.323,
-            402.648
+            4.372,
+            4.256,
+            4.269,
+            4.248,
+            4.19
           ],
-          "peak_rss_bytes": 167690240,
-          "peak_rss_mib": 159.92,
+          "peak_rss_bytes": 3702784,
+          "peak_rss_mib": 3.53,
+          "stdout": "MATCHED_POINTS=44900 TOTAL_POINTS=100000"
+        },
+        "metal_gpu": {
+          "median_ms": 25.186,
+          "min_ms": 24.051,
+          "max_ms": 26.282,
+          "runs_ms": [
+            26.282,
+            25.275,
+            25.186,
+            24.117,
+            24.051
+          ],
+          "peak_rss_bytes": 13762560,
+          "peak_rss_mib": 13.12,
+          "stdout": "MATCHED_POINTS=44900 TOTAL_POINTS=100000\nMODE=pip\nDEVICE=Apple M5\nGPU_MS=2.662\nWALL_MS=18.786",
+          "gpu_ms": 1.902,
+          "hot_ms": 2.433
+        },
+        "geopandas_shapely": {
+          "median_ms": 412.05,
+          "min_ms": 398.603,
+          "max_ms": 462.247,
+          "runs_ms": [
+            398.603,
+            412.05,
+            462.247
+          ],
+          "peak_rss_bytes": 167657472,
+          "peak_rss_mib": 159.89,
           "stdout": "MATCHED_POINTS=44901 TOTAL_POINTS=100000"
         }
       },
       "parity": {
         "arm64_vs_c": {
+          "shape_match": true,
+          "total_points": 100000,
+          "matched_a": 44900,
+          "matched_b": 44900,
+          "exact_matches": 100000,
+          "mismatches": 0,
+          "exact_match_pct": 100.0
+        },
+        "c_mt_vs_c": {
+          "shape_match": true,
+          "total_points": 100000,
+          "matched_a": 44900,
+          "matched_b": 44900,
+          "exact_matches": 100000,
+          "mismatches": 0,
+          "exact_match_pct": 100.0
+        },
+        "metal_vs_c": {
           "shape_match": true,
           "total_points": 100000,
           "matched_a": 44900,
@@ -398,9 +664,11 @@
         }
       },
       "speedups": {
-        "arm64_vs_c": 0.848,
-        "arm64_vs_geopandas": 5.74,
-        "c_vs_geopandas": 6.77
+        "arm64_vs_c": 3.403,
+        "arm64_vs_geopandas": 22.79,
+        "c_vs_geopandas": 6.7,
+        "c_mt_vs_geopandas": 96.82,
+        "metal_hot_vs_geopandas": 169.36
       }
     }
   }

@@ -146,8 +146,31 @@ class Arm64Asm:
         assert 0 <= imm12 < 4096
         self.emit(0xF1000000 | (imm12 << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
 
+    def adds_imm(self, rd: int, rn: int, imm12: int) -> None:
+        assert 0 <= imm12 < 4096
+        self.emit(0xB1000000 | (imm12 << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def cmn_imm(self, rn: int, imm12: int) -> None:
+        self.adds_imm(XZR, rn, imm12)
+
+    def cmn_w_imm(self, rn: int, imm12: int) -> None:
+        assert 0 <= imm12 < 4096
+        self.emit(0x3100001F | (imm12 << 10) | (_check_reg(rn) << 5))
+
     def cmp_imm(self, rn: int, imm12: int) -> None:
         self.subs_imm(XZR, rn, imm12)
+
+    def cmp_w(self, rn: int, rm: int) -> None:
+        self.emit(0x6B00001F | (_check_reg(rm) << 16) | (_check_reg(rn) << 5))
+
+    def and_w(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0x0A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def orr_w(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0x2A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def eor_w(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0x4A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
 
     def add(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
         assert 0 <= shift_lsl < 64
@@ -198,8 +221,13 @@ class Arm64Asm:
     def and_reg(self, rd: int, rn: int, rm: int) -> None:
         self.emit(0x8A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
 
-    def orr_reg(self, rd: int, rn: int, rm: int) -> None:
-        self.emit(0xAA000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+    def orr_reg(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
+        assert 0 <= shift_lsl < 64
+        self.emit(0xAA000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def orr_reg_lsr(self, rd: int, rn: int, rm: int, shift_lsr: int) -> None:
+        assert 0 <= shift_lsr < 64
+        self.emit(0xAA400000 | (_check_reg(rm) << 16) | (shift_lsr << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
 
     def eor_reg(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
         assert 0 <= shift_lsl < 64
@@ -409,6 +437,133 @@ class Arm64Asm:
         assert -256 <= simm9 <= 255
         self.emit(0x3C800400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(qt))
 
+    def ldur_q(self, qt: int, rn: int, simm9: int = 0) -> None:
+        """LDUR Qt, [Xn, #simm9] (unscaled 128-bit NEON load)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0x3CC00000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def stur_q(self, qt: int, rn: int, simm9: int = 0) -> None:
+        """STUR Qt, [Xn, #simm9] (unscaled 128-bit NEON store)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0x3C800000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def ldur_d(self, dt: int, rn: int, simm9: int = 0) -> None:
+        """LDUR Dt, [Xn, #simm9] (unscaled 64-bit load)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xFC400000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(dt))
+
+    def stur_d(self, dt: int, rn: int, simm9: int = 0) -> None:
+        """STUR Dt, [Xn, #simm9] (unscaled 64-bit store)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xFC000000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(dt))
+
+    def stur(self, rt: int, rn: int, simm9: int = 0) -> None:
+        """STUR Xt, [Xn, #simm9] (unscaled 64-bit GP store)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xF8000000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def ldur(self, rt: int, rn: int, simm9: int = 0) -> None:
+        """LDUR Xt, [Xn, #simm9] (unscaled 64-bit GP load)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xF8400000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def ldur_w(self, wt: int, rn: int, simm9: int = 0) -> None:
+        """LDUR Wt, [Xn, #simm9] (unscaled 32-bit GP load)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xB8400000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def stur_w(self, wt: int, rn: int, simm9: int = 0) -> None:
+        """STUR Wt, [Xn, #simm9] (unscaled 32-bit GP store)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xB8000000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def stp_q(self, qt1: int, qt2: int, rn: int, simm_bytes: int = 0) -> None:
+        """STP Qt1, Qt2, [Xn, #simm] (256-bit pair store)."""
+        assert simm_bytes % 16 == 0 and -1024 <= simm_bytes <= 1008
+        imm7 = (simm_bytes // 16) & 0x7F
+        w = 0xAD000000 | (imm7 << 15) | (_check_reg(qt2) << 10) | (_check_reg(rn) << 5) | _check_reg(qt1)
+        self.emit(w)
+
+    def stp_q_post(self, qt1: int, qt2: int, rn: int, simm_bytes: int) -> None:
+        """STP Qt1, Qt2, [Xn], #simm (post-index 256-bit pair store)."""
+        assert simm_bytes % 16 == 0 and -1024 <= simm_bytes <= 1008
+        imm7 = (simm_bytes // 16) & 0x7F
+        w = 0xAC800000 | (imm7 << 15) | (_check_reg(qt2) << 10) | (_check_reg(rn) << 5) | _check_reg(qt1)
+        self.emit(w)
+
+    def ldp_q(self, qt1: int, qt2: int, rn: int, simm_bytes: int = 0) -> None:
+        """LDP Qt1, Qt2, [Xn, #simm] (256-bit pair load)."""
+        assert simm_bytes % 16 == 0 and -1024 <= simm_bytes <= 1008
+        imm7 = (simm_bytes // 16) & 0x7F
+        w = 0xAD400000 | (imm7 << 15) | (_check_reg(qt2) << 10) | (_check_reg(rn) << 5) | _check_reg(qt1)
+        self.emit(w)
+
+    def ldp_q_post(self, qt1: int, qt2: int, rn: int, simm_bytes: int) -> None:
+        """LDP Qt1, Qt2, [Xn], #simm (post-index 256-bit pair load)."""
+        assert simm_bytes % 16 == 0 and -1024 <= simm_bytes <= 1008
+        imm7 = (simm_bytes // 16) & 0x7F
+        w = 0xACC00000 | (imm7 << 15) | (_check_reg(qt2) << 10) | (_check_reg(rn) << 5) | _check_reg(qt1)
+        self.emit(w)
+
+    def ldp_s(self, st1: int, st2: int, rn: int, simm_bytes: int = 0) -> None:
+        """LDP St1, St2, [Xn, #simm] (paired FP32 load)."""
+        assert simm_bytes % 4 == 0 and -256 <= simm_bytes <= 252
+        imm7 = (simm_bytes // 4) & 0x7F
+        w = 0x2D400000 | (imm7 << 15) | (_check_reg(st2) << 10) | (_check_reg(rn) << 5) | _check_reg(st1)
+        self.emit(w)
+
+    def ldp_s_post(self, st1: int, st2: int, rn: int, simm_bytes: int) -> None:
+        """LDP St1, St2, [Xn], #simm (post-index paired FP32 load)."""
+        assert simm_bytes % 4 == 0 and -256 <= simm_bytes <= 252
+        imm7 = (simm_bytes // 4) & 0x7F
+        w = 0x2CC00000 | (imm7 << 15) | (_check_reg(st2) << 10) | (_check_reg(rn) << 5) | _check_reg(st1)
+        self.emit(w)
+
+    def ldp_d(self, dt1: int, dt2: int, rn: int, simm_bytes: int = 0) -> None:
+        """LDP Dt1, Dt2, [Xn, #simm] (paired FP64 load)."""
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0x6D400000 | (imm7 << 15) | (_check_reg(dt2) << 10) | (_check_reg(rn) << 5) | _check_reg(dt1)
+        self.emit(w)
+
+    def ldp_d_post(self, dt1: int, dt2: int, rn: int, simm_bytes: int) -> None:
+        """LDP Dt1, Dt2, [Xn], #simm (post-index paired FP64 load)."""
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0x6CC00000 | (imm7 << 15) | (_check_reg(dt2) << 10) | (_check_reg(rn) << 5) | _check_reg(dt1)
+        self.emit(w)
+
+    def stp_d(self, dt1: int, dt2: int, rn: int, simm_bytes: int = 0) -> None:
+        """STP Dt1, Dt2, [Xn, #simm] (paired FP64 store)."""
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0x6D000000 | (imm7 << 15) | (_check_reg(dt2) << 10) | (_check_reg(rn) << 5) | _check_reg(dt1)
+        self.emit(w)
+
+    def stp_d_post(self, dt1: int, dt2: int, rn: int, simm_bytes: int) -> None:
+        """STP Dt1, Dt2, [Xn], #simm (post-index paired FP64 store)."""
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0x6C800000 | (imm7 << 15) | (_check_reg(dt2) << 10) | (_check_reg(rn) << 5) | _check_reg(dt1)
+        self.emit(w)
+
+    def ld2_4s_post(self, vt: int, rn: int) -> None:
+        """LD2 {Vt.4S, V(t+1).4S}, [Xn], #32 (de-interleave 4 (x, y) FP32 pairs)."""
+        self.emit(0x4CDF8800 | (_check_reg(rn) << 5) | _check_reg(vt))
+
+    def st2_2d_post(self, vt: int, rn: int) -> None:
+        """ST2 {Vt.2D, V(t+1).2D}, [Xn], #32 (interleave 2 (x, y) FP64 pairs)."""
+        self.emit(0x4C9F8C00 | (_check_reg(rn) << 5) | _check_reg(vt))
+
+    def ldrsw(self, xt: int, rn: int, imm_bytes: int = 0) -> None:
+        """LDRSW Xt, [Xn, #imm] (sign-extending 32-bit load into 64-bit Xt)."""
+        assert imm_bytes >= 0 and imm_bytes % 4 == 0 and (imm_bytes // 4) < 4096
+        self.emit(0xB9800000 | ((imm_bytes // 4) << 10) | (_check_reg(rn) << 5) | _check_reg(xt))
+
+    def ldrsw_reg_lsl2(self, xt: int, rn: int, rm: int) -> None:
+        """LDRSW Xt, [Xn, Xm, LSL #2] (sign-extending indexed int32 load)."""
+        self.emit(0xB8A07800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(xt))
+
 
     # ---------------- 32-bit uint32 Loads/Stores (Compact FE & Cluster Group IDs) ----------------
 
@@ -574,6 +729,70 @@ class Arm64Asm:
     def eor_v16b(self, vd: int, vn: int, vm: int) -> None:
         """EOR Vd.16B, Vn.16B, Vm.16B (zero a 128-bit NEON register with vd==vn==vm)."""
         self.emit(0x6E201C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def and_v16b(self, vd: int, vn: int, vm: int) -> None:
+        """AND Vd.16B, Vn.16B, Vm.16B."""
+        self.emit(0x4E201C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def orr_v16b(self, vd: int, vn: int, vm: int) -> None:
+        """ORR Vd.16B, Vn.16B, Vm.16B (also MOV Vd.16B, Vn.16B when vn==vm)."""
+        self.emit(0x4EA01C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def movi_v16b(self, vd: int, imm8: int) -> None:
+        """MOVI Vd.16B, #imm8 (replicate 8-bit immediate across all 16 bytes)."""
+        assert 0 <= imm8 <= 255
+        abc = (imm8 >> 5) & 0x7
+        defgh = imm8 & 0x1F
+        self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
+
+    def dup_v8h_gp(self, vd: int, rn: int) -> None:
+        """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""
+        self.emit(0x4E020C00 | (_check_reg(rn) << 5) | _check_reg(vd))
+
+    def dup_v4s_elem0(self, vd: int, vn: int) -> None:
+        """DUP Vd.4S, Vn.S[0] (broadcast scalar FP32 lane 0 across 4 lanes)."""
+        self.emit(0x4E040400 | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def cmeq_v8h(self, vd: int, vn: int, vm: int) -> None:
+        """CMEQ Vd.8H, Vn.8H, Vm.8H."""
+        self.emit(0x6E608C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fcmgt_4s(self, vd: int, vn: int, vm: int) -> None:
+        """FCMGT Vd.4S, Vn.4S, Vm.4S (4-wide FP32 greater-than mask)."""
+        self.emit(0x6EA0E400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fcmge_4s(self, vd: int, vn: int, vm: int) -> None:
+        """FCMGE Vd.4S, Vn.4S, Vm.4S (4-wide FP32 greater-or-equal mask)."""
+        self.emit(0x6E20E400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def ext_v16b(self, vd: int, vn: int, vm: int, imm4: int) -> None:
+        """EXT Vd.16B, Vn.16B, Vm.16B, #imm4 (byte-granularity vector shift/concat)."""
+        assert 0 <= imm4 <= 15
+        self.emit(0x6E000000 | (_check_reg(vm) << 16) | (imm4 << 11) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def umaxv_s_4s(self, sd: int, vn: int) -> None:
+        """UMAXV Sd, Vn.4S (unsigned max across 4x 32-bit lanes -> Sd)."""
+        self.emit(0x6EB0A800 | (_check_reg(vn) << 5) | _check_reg(sd))
+
+    def uminv_s_4s(self, sd: int, vn: int) -> None:
+        """UMINV Sd, Vn.4S (unsigned min across 4x 32-bit lanes -> Sd)."""
+        self.emit(0x6EB1A800 | (_check_reg(vn) << 5) | _check_reg(sd))
+
+    def fmov_w_s(self, wd: int, sn: int) -> None:
+        """FMOV Wd, Sn (raw 32-bit bit-copy S -> W)."""
+        self.emit(0x1E260000 | (_check_reg(sn) << 5) | _check_reg(wd))
+
+    def fcvtl_2d_2s(self, vd: int, vn: int) -> None:
+        """FCVTL Vd.2D, Vn.2S (widen low 2x FP32 -> 2x FP64)."""
+        self.emit(0x0E617800 | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fcvtl2_2d_4s(self, vd: int, vn: int) -> None:
+        """FCVTL2 Vd.2D, Vn.4S (widen high 2x FP32 -> 2x FP64)."""
+        self.emit(0x4E617800 | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmls_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FMLS Vd.2D, Vn.2D, Vm.2D (2-wide FP64 SIMD fused multiply-subtract: Vd -= Vn*Vm)."""
+        self.emit(0x4EE0CC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def dup_2d_elem0(self, vd: int, vn: int) -> None:
         """DUP Vd.2D, Vn.D[0] (broadcast scalar D lane 0 into both FP64 NEON lanes)."""
