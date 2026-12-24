@@ -1,0 +1,14 @@
+[project]
+name = "bd-gis-silicon"
+version = "0.1.0"
+description = "Zero-dependency ARM64/NEON Bangladesh GIS cartography rasterizer and spatial join engine for BDPolicyLab"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Md Deluair Hossen" }]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

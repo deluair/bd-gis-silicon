@@ -1,0 +1,786 @@
+"""Pure raw ARM64 (AArch64) & NEON 128-bit FP64 SIMD machine-code instruction encoder.
+
+Zero external compiler, zero assembler, zero linker: emits raw 32-bit little-endian
+AArch64 instruction words directly with two-pass branch/ADR label resolution.
+"""
+
+from __future__ import annotations
+
+import struct
+from collections.abc import Callable
+
+# Register constants
+XZR = 31
+SP = 31
+FP = 29
+LR = 30
+
+# Condition codes (ARM64)
+COND = {
+    "eq": 0x0,
+    "ne": 0x1,
+    "cs": 0x2,
+    "hs": 0x2,
+    "cc": 0x3,
+    "lo": 0x3,
+    "mi": 0x4,
+    "pl": 0x5,
+    "vs": 0x6,
+    "vc": 0x7,
+    "hi": 0x8,
+    "ls": 0x9,
+    "ge": 0xA,
+    "lt": 0xB,
+    "gt": 0xC,
+    "le": 0xD,
+    "al": 0xE,
+}
+
+
+def _check_reg(r: int, allow_31: bool = True) -> int:
+    hi = 31 if allow_31 else 30
+    if not (0 <= r <= hi):
+        raise ValueError(f"Invalid register index {r}")
+    return r & 0x1F
+
+
+class Arm64Asm:
+    """Two-pass raw 32-bit AArch64 machine-code builder."""
+
+    def __init__(self) -> None:
+        self.words: list[int] = []
+        self.labels: dict[str, int] = {}
+        self._fixups: list[tuple[int, str, Callable[[int], int]]] = []
+        self.rodata: bytearray = bytearray()
+        self._rodata_labels: dict[str, int] = {}
+
+    @property
+    def pc_offset(self) -> int:
+        return len(self.words) * 4
+
+    def emit(self, word: int) -> None:
+        self.words.append(word & 0xFFFFFFFF)
+
+    def label(self, name: str) -> None:
+        if name in self.labels:
+            raise ValueError(f"Duplicate label: {name}")
+        self.labels[name] = len(self.words) * 4
+
+    def add_rodata(self, name: str, data: bytes, align: int = 8) -> str:
+        """Append immutable data (strings, FP64 constants) placed immediately after code."""
+        if name in self._rodata_labels:
+            raise ValueError(f"Duplicate rodata label: {name}")
+        pad = (align - (len(self.rodata) % align)) % align
+        self.rodata.extend(b"\x00" * pad)
+        self._rodata_labels[name] = len(self.rodata)
+        self.rodata.extend(data)
+        return name
+
+    def add_f64_const(self, name: str, val: float) -> str:
+        return self.add_rodata(name, struct.pack("<d", val), align=8)
+
+    def add_f32_const(self, name: str, val: float) -> str:
+        return self.add_rodata(name, struct.pack("<f", val), align=4)
+
+    def add_f64x2_const(self, name: str, v0: float, v1: float | None = None) -> str:
+        if v1 is None:
+            v1 = v0
+        return self.add_rodata(name, struct.pack("<dd", v0, v1), align=16)
+
+    def add_u64_const(self, name: str, val: int) -> str:
+        return self.add_rodata(name, struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF), align=8)
+
+    # ---------------- Integer Moves & Immediates ----------------
+
+    def movz(self, rd: int, imm16: int, shift: int = 0) -> None:
+        hw = shift // 16
+        assert shift in (0, 16, 32, 48)
+        self.emit(0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+
+    def movk(self, rd: int, imm16: int, shift: int = 0) -> None:
+        hw = shift // 16
+        assert shift in (0, 16, 32, 48)
+        self.emit(0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+
+    def movn(self, rd: int, imm16: int, shift: int = 0) -> None:
+        hw = shift // 16
+        assert shift in (0, 16, 32, 48)
+        self.emit(0x92800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | _check_reg(rd))
+
+    def mov_imm64(self, rd: int, val: int) -> None:
+        """Load any 64-bit integer constant in 1-4 instructions."""
+        u = val & 0xFFFFFFFFFFFFFFFF
+        if u == 0:
+            self.movz(rd, 0, 0)
+            return
+        chunks = [(u >> s) & 0xFFFF for s in (0, 16, 32, 48)]
+        first = True
+        for idx, c in enumerate(chunks):
+            if c != 0:
+                if first:
+                    self.movz(rd, c, idx * 16)
+                    first = False
+                else:
+                    self.movk(rd, c, idx * 16)
+
+    def mov(self, rd: int, rm: int) -> None:
+        """64-bit register move (ORR Xd, XZR, Xm; or ADD Xd, Xm, #0 if SP involved)."""
+        if rd == SP or rm == SP:
+            self.add_imm(rd, rm, 0)
+        else:
+            self.emit(0xAA0003E0 | (_check_reg(rm) << 16) | _check_reg(rd))
+
+    # ---------------- Integer ALU & Shifts ----------------
+
+    def add_imm(self, rd: int, rn: int, imm12: int, shift12: bool = False) -> None:
+        assert 0 <= imm12 < 4096
+        sh = 1 if shift12 else 0
+        self.emit(0x91000000 | (sh << 22) | (imm12 << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def sub_imm(self, rd: int, rn: int, imm12: int, shift12: bool = False) -> None:
+        assert 0 <= imm12 < 4096
+        sh = 1 if shift12 else 0
+        self.emit(0xD1000000 | (sh << 22) | (imm12 << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def subs_imm(self, rd: int, rn: int, imm12: int) -> None:
+        assert 0 <= imm12 < 4096
+        self.emit(0xF1000000 | (imm12 << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def cmp_imm(self, rn: int, imm12: int) -> None:
+        self.subs_imm(XZR, rn, imm12)
+
+    def add(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
+        assert 0 <= shift_lsl < 64
+        w = 0x8B000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        self.emit(w)
+
+    def sub(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
+        assert 0 <= shift_lsl < 64
+        w = 0xCB000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        self.emit(w)
+
+    def subs(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0xEB000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def cmp(self, rn: int, rm: int) -> None:
+        self.subs(XZR, rn, rm)
+
+    def mul(self, rd: int, rn: int, rm: int) -> None:
+        # MADD Xd, Xn, Xm, XZR
+        self.emit(0x9B007C00 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def madd(self, rd: int, rn: int, rm: int, ra: int) -> None:
+        w = (
+            0x9B000000
+            | (_check_reg(rm) << 16)
+            | (_check_reg(ra) << 10)
+            | (_check_reg(rn) << 5)
+            | _check_reg(rd)
+        )
+        self.emit(w)
+
+    def msub(self, rd: int, rn: int, rm: int, ra: int) -> None:
+        w = (
+            0x9B008000
+            | (_check_reg(rm) << 16)
+            | (_check_reg(ra) << 10)
+            | (_check_reg(rn) << 5)
+            | _check_reg(rd)
+        )
+        self.emit(w)
+
+    def udiv(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0x9AC00800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def sdiv(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0x9AC00C00 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def and_reg(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0x8A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def orr_reg(self, rd: int, rn: int, rm: int) -> None:
+        self.emit(0xAA000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def eor_reg(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
+        assert 0 <= shift_lsl < 64
+        w = 0xCA000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        self.emit(w)
+
+    def lsl_imm(self, rd: int, rn: int, shift: int) -> None:
+        # UBFM Xd, Xn, #(-shift mod 64), #(63 - shift)
+        assert 1 <= shift <= 63
+        immr = (-shift) & 63
+        imms = 63 - shift
+        self.emit(0xD3400000 | (immr << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def lsr_imm(self, rd: int, rn: int, shift: int) -> None:
+        # UBFM Xd, Xn, #shift, #63
+        assert 1 <= shift <= 63
+        self.emit(0xD340FC00 | (shift << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def ror_imm(self, rd: int, rn: int, shift: int) -> None:
+        # EXTR Xd, Xn, Xn, #shift
+        assert 0 <= shift <= 63
+        self.emit(
+            0x93C00000 | (_check_reg(rn) << 16) | (shift << 10) | (_check_reg(rn) << 5) | _check_reg(rd)
+        )
+
+    def neg(self, rd: int, rm: int) -> None:
+        self.sub(rd, XZR, rm)
+
+    def asr_imm(self, rd: int, rn: int, shift: int) -> None:
+        # SBFM Xd, Xn, #shift, #63
+        assert 1 <= shift <= 63
+        self.emit(0x9340FC00 | (shift << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def ubfx(self, rd: int, rn: int, lsb: int, width: int) -> None:
+        # UBFM Xd, Xn, #lsb, #(lsb + width - 1)
+        assert 0 <= lsb < 64 and 1 <= width <= 64 - lsb
+        imms = lsb + width - 1
+        self.emit(0xD3400000 | (lsb << 16) | (imms << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def cset(self, rd: int, cond: str) -> None:
+        """CSET Xd, cond (CSINC Xd, XZR, XZR, invert(cond))."""
+        inv_cc = COND[cond.lower()] ^ 1
+        self.emit(0x9A9F07E0 | (inv_cc << 12) | _check_reg(rd))
+
+    def csel(self, rd: int, rn: int, rm: int, cond: str) -> None:
+        """CSEL Xd, Xn, Xm, cond."""
+        cc = COND[cond.lower()]
+        self.emit(0x9A800000 | (_check_reg(rm) << 16) | (cc << 12) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    # ---------------- Memory (Integer, FP64 Scalar, NEON 128-bit Q) ----------------
+
+    def ldr(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
+        assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
+        self.emit(0xF9400000 | ((imm_bytes // 8) << 10) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def str(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
+        assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
+        self.emit(0xF9000000 | ((imm_bytes // 8) << 10) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def ldr_reg_lsl3(self, rt: int, rn: int, rm: int) -> None:
+        """LDR Xt, [Xn, Xm, LSL #3]"""
+        self.emit(0xF8607800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def str_reg_lsl3(self, rt: int, rn: int, rm: int) -> None:
+        """STR Xt, [Xn, Xm, LSL #3]"""
+        self.emit(0xF8207800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def ldrb(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
+        assert 0 <= imm_bytes < 4096
+        self.emit(0x39400000 | (imm_bytes << 10) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def strb(self, rt: int, rn: int, imm_bytes: int = 0) -> None:
+        assert 0 <= imm_bytes < 4096
+        self.emit(0x39000000 | (imm_bytes << 10) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def strb_post(self, rt: int, rn: int, simm9: int) -> None:
+        assert -256 <= simm9 <= 255
+        self.emit(0x38000400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(rt))
+
+    def stp_pre(self, rt1: int, rt2: int, rn: int, simm_bytes: int) -> None:
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0xA9800000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn) << 5) | _check_reg(rt1)
+        self.emit(w)
+
+    def stp_post(self, rt1: int, rt2: int, rn: int, simm_bytes: int) -> None:
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0xA8800000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn) << 5) | _check_reg(rt1)
+        self.emit(w)
+
+    def stp(self, rt1: int, rt2: int, rn: int, simm_bytes: int = 0) -> None:
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0xA9000000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn) << 5) | _check_reg(rt1)
+        self.emit(w)
+
+    def ldp(self, rt1: int, rt2: int, rn: int, simm_bytes: int = 0) -> None:
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0xA9400000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn) << 5) | _check_reg(rt1)
+        self.emit(w)
+
+    def ldp_post(self, rt1: int, rt2: int, rn: int, simm_bytes: int) -> None:
+        assert simm_bytes % 8 == 0 and -512 <= simm_bytes <= 504
+        imm7 = (simm_bytes // 8) & 0x7F
+        w = 0xA8C00000 | (imm7 << 15) | (_check_reg(rt2) << 10) | (_check_reg(rn) << 5) | _check_reg(rt1)
+        self.emit(w)
+
+    # ---------------- 16-bit Halfword Loads/Stores (int16_t feat_buf) ----------------
+
+    def ldrsh(self, xt: int, rn: int, imm_bytes: int = 0) -> None:
+        """LDRSH Xt, [Xn, #imm] (sign-extended 16-bit load into 64-bit Xt)."""
+        assert imm_bytes >= 0 and imm_bytes % 2 == 0 and (imm_bytes // 2) < 4096
+        self.emit(0x79800000 | ((imm_bytes // 2) << 10) | (_check_reg(rn) << 5) | _check_reg(xt))
+
+    def ldursh(self, xt: int, rn: int, simm9: int = 0) -> None:
+        """LDURSH Xt, [Xn, #simm9] (unscaled signed-offset 16-bit load into 64-bit Xt)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0x78800000 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(xt))
+
+    def strh(self, wt: int, rn: int, imm_bytes: int = 0) -> None:
+        """STRH Wt, [Xn, #imm] (16-bit store)."""
+        assert imm_bytes >= 0 and imm_bytes % 2 == 0 and (imm_bytes // 2) < 4096
+        self.emit(0x79000000 | ((imm_bytes // 2) << 10) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def strh_post(self, wt: int, rn: int, simm9: int) -> None:
+        """STRH Wt, [Xn], #simm9 (post-increment 16-bit store)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0x78000400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    # ---------------- 32-bit Float (FP32 S-register) Loads/Stores ----------------
+
+    def ldr_s(self, st: int, rn: int, imm_bytes: int = 0) -> None:
+        """LDR St, [Xn, #imm] (32-bit FP32 scalar load)."""
+        assert imm_bytes >= 0 and imm_bytes % 4 == 0 and (imm_bytes // 4) < 4096
+        self.emit(0xBD400000 | ((imm_bytes // 4) << 10) | (_check_reg(rn) << 5) | _check_reg(st))
+
+    def str_s(self, st: int, rn: int, imm_bytes: int = 0) -> None:
+        """STR St, [Xn, #imm] (32-bit FP32 scalar store)."""
+        assert imm_bytes >= 0 and imm_bytes % 4 == 0 and (imm_bytes // 4) < 4096
+        self.emit(0xBD000000 | ((imm_bytes // 4) << 10) | (_check_reg(rn) << 5) | _check_reg(st))
+
+    def ldr_s_post(self, st: int, rn: int, simm9: int) -> None:
+        """LDR St, [Xn], #simm9 (post-increment FP32 load)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xBC400400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(st))
+
+    def str_s_post(self, st: int, rn: int, simm9: int) -> None:
+        """STR St, [Xn], #simm9 (post-increment FP32 store)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xBC000400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(st))
+
+    def ldr_s_reg_lsl2(self, st: int, rn: int, rm: int) -> None:
+        """LDR St, [Xn, Xm, LSL #2] (indexed FP32 load)."""
+        self.emit(0xBC607800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(st))
+
+    def str_s_reg_lsl2(self, st: int, rn: int, rm: int) -> None:
+        """STR St, [Xn, Xm, LSL #2] (indexed FP32 store)."""
+        self.emit(0xBC207800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(st))
+
+    def ldr_d(self, dt: int, rn: int, imm_bytes: int = 0) -> None:
+        """LDR Dt, [Xn, #imm] (64-bit FP64 scalar load)."""
+        assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
+        self.emit(0xFD400000 | ((imm_bytes // 8) << 10) | (_check_reg(rn) << 5) | _check_reg(dt))
+
+    def str_d(self, dt: int, rn: int, imm_bytes: int = 0) -> None:
+        """STR Dt, [Xn, #imm] (64-bit FP64 scalar store)."""
+        assert imm_bytes >= 0 and imm_bytes % 8 == 0 and (imm_bytes // 8) < 4096
+        self.emit(0xFD000000 | ((imm_bytes // 8) << 10) | (_check_reg(rn) << 5) | _check_reg(dt))
+
+    def ldr_d_post(self, dt: int, rn: int, simm9: int) -> None:
+        """LDR Dt, [Xn], #simm9"""
+        assert -256 <= simm9 <= 255
+        self.emit(0xFC400400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(dt))
+
+    def str_d_post(self, dt: int, rn: int, simm9: int) -> None:
+        """STR Dt, [Xn], #simm9"""
+        assert -256 <= simm9 <= 255
+        self.emit(0xFC000400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(dt))
+
+    def ldr_d_reg_lsl3(self, dt: int, rn: int, rm: int) -> None:
+        """LDR Dt, [Xn, Xm, LSL #3]"""
+        self.emit(0xFC607800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(dt))
+
+    def str_d_reg_lsl3(self, dt: int, rn: int, rm: int) -> None:
+        """STR Dt, [Xn, Xm, LSL #3]"""
+        self.emit(0xFC207800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(dt))
+
+    def ldr_q(self, qt: int, rn: int, imm_bytes: int = 0) -> None:
+        """LDR Qt, [Xn, #imm] (128-bit NEON vector load, 2x FP64)."""
+        assert imm_bytes >= 0 and imm_bytes % 16 == 0 and (imm_bytes // 16) < 4096
+        self.emit(0x3DC00000 | ((imm_bytes // 16) << 10) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def str_q(self, qt: int, rn: int, imm_bytes: int = 0) -> None:
+        """STR Qt, [Xn, #imm] (128-bit NEON vector store, 2x FP64)."""
+        assert imm_bytes >= 0 and imm_bytes % 16 == 0 and (imm_bytes // 16) < 4096
+        self.emit(0x3D800000 | ((imm_bytes // 16) << 10) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def ldr_q_post(self, qt: int, rn: int, simm9: int) -> None:
+        """LDR Qt, [Xn], #simm9 (post-increment 128-bit NEON load)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0x3CC00400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+    def str_q_post(self, qt: int, rn: int, simm9: int) -> None:
+        """STR Qt, [Xn], #simm9 (post-increment 128-bit NEON store)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0x3C800400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(qt))
+
+
+    # ---------------- 32-bit uint32 Loads/Stores (Compact FE & Cluster Group IDs) ----------------
+
+    def ldr_w(self, wt: int, rn: int, imm_bytes: int = 0) -> None:
+        """LDR Wt, [Xn, #imm] (zero-extending 32-bit uint32 load into 64-bit Xt)."""
+        assert imm_bytes >= 0 and imm_bytes % 4 == 0 and (imm_bytes // 4) < 4096
+        self.emit(0xB9400000 | ((imm_bytes // 4) << 10) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def str_w(self, wt: int, rn: int, imm_bytes: int = 0) -> None:
+        """STR Wt, [Xn, #imm] (32-bit uint32 store)."""
+        assert imm_bytes >= 0 and imm_bytes % 4 == 0 and (imm_bytes // 4) < 4096
+        self.emit(0xB9000000 | ((imm_bytes // 4) << 10) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def ldr_w_reg_lsl2(self, wt: int, rn: int, rm: int) -> None:
+        """LDR Wt, [Xn, Xm, LSL #2] (zero-extending indexed uint32 load)."""
+        self.emit(0xB8607800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def str_w_reg_lsl2(self, wt: int, rn: int, rm: int) -> None:
+        """STR Wt, [Xn, Xm, LSL #2] (indexed uint32 store)."""
+        self.emit(0xB8207800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def str_w_post(self, wt: int, rn: int, simm9: int) -> None:
+        """STR Wt, [Xn], #simm9 (post-increment 32-bit store)."""
+        assert -256 <= simm9 <= 255
+        self.emit(0xB8000400 | ((simm9 & 0x1FF) << 12) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def ldrb_reg(self, wt: int, rn: int, rm: int) -> None:
+        """LDRB Wt, [Xn, Xm] (indexed uint8 active-mask load)."""
+        self.emit(0x38606800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    def strb_reg(self, wt: int, rn: int, rm: int) -> None:
+        """STRB Wt, [Xn, Xm] (indexed uint8 active-mask store)."""
+        self.emit(0x38206800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(wt))
+
+    # ---------------- Scalar FP64 (IEEE-754 double) ----------------
+
+    def fmov_d_x(self, dd: int, xn: int) -> None:
+        """FMOV Dd, Xn (raw 64-bit bit-copy X -> D)."""
+        self.emit(0x9E670000 | (_check_reg(xn) << 5) | _check_reg(dd))
+
+    def fmov_x_d(self, xd: int, dn: int) -> None:
+        """FMOV Xd, Dn (raw 64-bit bit-copy D -> X)."""
+        self.emit(0x9E660000 | (_check_reg(dn) << 5) | _check_reg(xd))
+
+    def fmov_d(self, dd: int, dn: int) -> None:
+        self.emit(0x1E604000 | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def scvtf_d_x(self, dd: int, xn: int) -> None:
+        """SCVTF Dd, Xn (signed 64-bit int -> FP64)."""
+        self.emit(0x9E620000 | (_check_reg(xn) << 5) | _check_reg(dd))
+
+    def ucvtf_d_x(self, dd: int, xn: int) -> None:
+        """UCVTF Dd, Xn (unsigned 64-bit int -> FP64)."""
+        self.emit(0x9E630000 | (_check_reg(xn) << 5) | _check_reg(dd))
+
+    def fcvtzs_x_d(self, xd: int, dn: int) -> None:
+        """FCVTZS Xd, Dn (FP64 -> signed 64-bit int toward zero)."""
+        self.emit(0x9E780000 | (_check_reg(dn) << 5) | _check_reg(xd))
+
+    def fcvtns_x_d(self, xd: int, dn: int) -> None:
+        """FCVTNS Xd, Dn (FP64 -> signed 64-bit int, round to nearest)."""
+        self.emit(0x9E600000 | (_check_reg(dn) << 5) | _check_reg(xd))
+
+    def fadd_d(self, dd: int, dn: int, dm: int) -> None:
+        self.emit(0x1E602800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fsub_d(self, dd: int, dn: int, dm: int) -> None:
+        self.emit(0x1E603800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmul_d(self, dd: int, dn: int, dm: int) -> None:
+        self.emit(0x1E600800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fdiv_d(self, dd: int, dn: int, dm: int) -> None:
+        self.emit(0x1E601800 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fmadd_d(self, dd: int, dn: int, dm: int, da: int) -> None:
+        """Dd = Da + Dn * Dm (fused multiply-add, single rounding)."""
+        w = (
+            0x1F400000
+            | (_check_reg(dm) << 16)
+            | (_check_reg(da) << 10)
+            | (_check_reg(dn) << 5)
+            | _check_reg(dd)
+        )
+        self.emit(w)
+
+    def fmsub_d(self, dd: int, dn: int, dm: int, da: int) -> None:
+        """Dd = Da - Dn * Dm (fused multiply-subtract)."""
+        w = (
+            0x1F408000
+            | (_check_reg(dm) << 16)
+            | (_check_reg(da) << 10)
+            | (_check_reg(dn) << 5)
+            | _check_reg(dd)
+        )
+        self.emit(w)
+
+    def fsqrt_d(self, dd: int, dn: int) -> None:
+        self.emit(0x1E61C000 | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fabs_d(self, dd: int, dn: int) -> None:
+        self.emit(0x1E60C000 | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fneg_d(self, dd: int, dn: int) -> None:
+        self.emit(0x1E614000 | (_check_reg(dn) << 5) | _check_reg(dd))
+
+    def fcmp_d(self, dn: int, dm: int) -> None:
+        self.emit(0x1E602000 | (_check_reg(dm) << 16) | (_check_reg(dn) << 5))
+
+    def fcmp_d_zero(self, dn: int) -> None:
+        self.emit(0x1E602008 | (_check_reg(dn) << 5))
+
+    def fcvtps_x_d(self, xd: int, dn: int) -> None:
+        """FCVTPS Xd, Dn (FP64 -> signed 64-bit int, ceil toward +inf)."""
+        self.emit(0x9E680000 | (_check_reg(dn) << 5) | _check_reg(xd))
+
+    def fcvtms_x_d(self, xd: int, dn: int) -> None:
+        """FCVTMS Xd, Dn (FP64 -> signed 64-bit int, floor toward -inf)."""
+        self.emit(0x9E700000 | (_check_reg(dn) << 5) | _check_reg(xd))
+
+    # ---------------- Scalar FP32 (IEEE-754 single) & FP32<->FP64 ----------------
+
+    def fmov_s(self, sd: int, sn: int) -> None:
+        self.emit(0x1E204000 | (_check_reg(sn) << 5) | _check_reg(sd))
+
+    def fcvt_d_s(self, dd: int, sn: int) -> None:
+        """FCVT Dd, Sn (FP32 -> FP64)."""
+        self.emit(0x1E22C000 | (_check_reg(sn) << 5) | _check_reg(dd))
+
+    def fcvt_s_d(self, sd: int, dn: int) -> None:
+        """FCVT Sd, Dn (FP64 -> FP32)."""
+        self.emit(0x1E624000 | (_check_reg(dn) << 5) | _check_reg(sd))
+
+    def scvtf_s_x(self, sd: int, xn: int) -> None:
+        """SCVTF Sd, Xn (signed 64-bit int -> FP32)."""
+        self.emit(0x9E220000 | (_check_reg(xn) << 5) | _check_reg(sd))
+
+    def fcvtps_x_s(self, xd: int, sn: int) -> None:
+        """FCVTPS Xd, Sn (FP32 -> signed 64-bit int, ceil toward +inf)."""
+        self.emit(0x9E280000 | (_check_reg(sn) << 5) | _check_reg(xd))
+
+    def fcvtms_x_s(self, xd: int, sn: int) -> None:
+        """FCVTMS Xd, Sn (FP32 -> signed 64-bit int, floor toward -inf)."""
+        self.emit(0x9E300000 | (_check_reg(sn) << 5) | _check_reg(xd))
+
+    def fadd_s(self, sd: int, sn: int, sm: int) -> None:
+        self.emit(0x1E202800 | (_check_reg(sm) << 16) | (_check_reg(sn) << 5) | _check_reg(sd))
+
+    def fsub_s(self, sd: int, sn: int, sm: int) -> None:
+        self.emit(0x1E203800 | (_check_reg(sm) << 16) | (_check_reg(sn) << 5) | _check_reg(sd))
+
+    def fmul_s(self, sd: int, sn: int, sm: int) -> None:
+        self.emit(0x1E200800 | (_check_reg(sm) << 16) | (_check_reg(sn) << 5) | _check_reg(sd))
+
+    def fdiv_s(self, sd: int, sn: int, sm: int) -> None:
+        self.emit(0x1E201800 | (_check_reg(sm) << 16) | (_check_reg(sn) << 5) | _check_reg(sd))
+
+    def fcmp_s(self, sn: int, sm: int) -> None:
+        self.emit(0x1E202000 | (_check_reg(sm) << 16) | (_check_reg(sn) << 5))
+
+    # ---------------- NEON 128-bit FP64 SIMD (2x double per vector register) ----------------
+
+    def eor_v16b(self, vd: int, vn: int, vm: int) -> None:
+        """EOR Vd.16B, Vn.16B, Vm.16B (zero a 128-bit NEON register with vd==vn==vm)."""
+        self.emit(0x6E201C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def dup_2d_elem0(self, vd: int, vn: int) -> None:
+        """DUP Vd.2D, Vn.D[0] (broadcast scalar D lane 0 into both FP64 NEON lanes)."""
+        self.emit(0x4E080400 | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fadd_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FADD Vd.2D, Vn.2D, Vm.2D"""
+        self.emit(0x4E60D400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fsub_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FSUB Vd.2D, Vn.2D, Vm.2D"""
+        self.emit(0x4EE0D400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmul_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FMUL Vd.2D, Vn.2D, Vm.2D"""
+        self.emit(0x6E60DC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fdiv_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FDIV Vd.2D, Vn.2D, Vm.2D"""
+        self.emit(0x6E60FC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmla_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FMLA Vd.2D, Vn.2D, Vm.2D (2-wide FP64 SIMD fused multiply-accumulate)."""
+        self.emit(0x4E60CC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fsqrt_2d(self, vd: int, vn: int) -> None:
+        """FSQRT Vd.2D, Vn.2D"""
+        self.emit(0x6EE1F800 | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def faddp_d(self, dd: int, vn: int) -> None:
+        """FADDP Dd, Vn.2D (horizontal sum of 2 FP64 SIMD lanes -> scalar Dd)."""
+        self.emit(0x7E70D800 | (_check_reg(vn) << 5) | _check_reg(dd))
+
+    def ins_d_from_d0(self, vd: int, lane: int, vn: int) -> None:
+        """INS Vd.D[lane], Vn.D[0]"""
+        assert lane in (0, 1)
+        imm5 = 0b01000 | (lane << 4)
+        self.emit(0x6E000400 | (imm5 << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def umov_x_d1(self, xd: int, vn: int) -> None:
+        """UMOV Xd, Vn.D[1] (extract lane 1 of NEON 2D register to Xd)."""
+        self.emit(0x4E183C00 | (_check_reg(vn) << 5) | _check_reg(xd))
+
+    # ---------------- PC-Relative Addressing & Control Flow ----------------
+
+    def adr(self, rd: int, label_name: str) -> None:
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            if not (-(1 << 20) <= rel_bytes < (1 << 20)):
+                raise ValueError(f"ADR target {label_name} out of range: {rel_bytes}")
+            immlo = rel_bytes & 3
+            immhi = (rel_bytes >> 2) & 0x7FFFF
+            return 0x10000000 | (immlo << 29) | (immhi << 5) | _check_reg(rd)
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def ldr_d_lit(self, dt: int, label_name: str) -> None:
+        """LDR Dt, label (PC-relative 64-bit FP64 literal load from rodata)."""
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0 and -(1 << 20) <= rel_bytes < (1 << 20)
+            imm19 = (rel_bytes >> 2) & 0x7FFFF
+            return 0x5C000000 | (imm19 << 5) | _check_reg(dt)
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def ldr_s_lit(self, st: int, label_name: str) -> None:
+        """LDR St, label (PC-relative 32-bit FP32 literal load from rodata)."""
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0 and -(1 << 20) <= rel_bytes < (1 << 20)
+            imm19 = (rel_bytes >> 2) & 0x7FFFF
+            return 0x1C000000 | (imm19 << 5) | _check_reg(st)
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def ldr_q_lit(self, qt: int, label_name: str) -> None:
+        """LDR Qt, label (PC-relative 128-bit NEON literal load from rodata)."""
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0 and -(1 << 20) <= rel_bytes < (1 << 20)
+            imm19 = (rel_bytes >> 2) & 0x7FFFF
+            return 0x9C000000 | (imm19 << 5) | _check_reg(qt)
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def b(self, label_name: str) -> None:
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0
+            imm26 = (rel_bytes >> 2) & 0x3FFFFFF
+            return 0x14000000 | imm26
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def bl(self, label_name: str) -> None:
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0
+            imm26 = (rel_bytes >> 2) & 0x3FFFFFF
+            return 0x94000000 | imm26
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def b_cond(self, cond: str, label_name: str) -> None:
+        cc = COND[cond.lower()]
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0 and -(1 << 20) <= rel_bytes < (1 << 20)
+            imm19 = (rel_bytes >> 2) & 0x7FFFF
+            return 0x54000000 | (imm19 << 5) | cc
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def cbz(self, rt: int, label_name: str) -> None:
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0 and -(1 << 20) <= rel_bytes < (1 << 20)
+            imm19 = (rel_bytes >> 2) & 0x7FFFF
+            return 0xB4000000 | (imm19 << 5) | _check_reg(rt)
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def cbnz(self, rt: int, label_name: str) -> None:
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0 and -(1 << 20) <= rel_bytes < (1 << 20)
+            imm19 = (rel_bytes >> 2) & 0x7FFFF
+            return 0xB5000000 | (imm19 << 5) | _check_reg(rt)
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def tbz(self, rt: int, bit: int, label_name: str) -> None:
+        """TBZ Xt, #bit, label."""
+        assert 0 <= bit < 64
+        b5 = (bit >> 5) & 1
+        b40 = bit & 0x1F
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0 and -(1 << 15) <= rel_bytes < (1 << 15)
+            imm14 = (rel_bytes >> 2) & 0x3FFF
+            return 0x36000000 | (b5 << 31) | (b40 << 19) | (imm14 << 5) | _check_reg(rt)
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def tbnz(self, rt: int, bit: int, label_name: str) -> None:
+        """TBNZ Xt, #bit, label."""
+        assert 0 <= bit < 64
+        b5 = (bit >> 5) & 1
+        b40 = bit & 0x1F
+        idx = len(self.words)
+        self.emit(0)
+
+        def _patch(rel_bytes: int) -> int:
+            assert rel_bytes % 4 == 0 and -(1 << 15) <= rel_bytes < (1 << 15)
+            imm14 = (rel_bytes >> 2) & 0x3FFF
+            return 0x37000000 | (b5 << 31) | (b40 << 19) | (imm14 << 5) | _check_reg(rt)
+
+        self._fixups.append((idx, label_name, _patch))
+
+    def ret(self, rn: int = LR) -> None:
+        self.emit(0xD65F0000 | (_check_reg(rn) << 5))
+
+    def svc(self, imm16: int = 0x80) -> None:
+        self.emit(0xD4000001 | ((imm16 & 0xFFFF) << 5))
+
+    def nop(self) -> None:
+        self.emit(0xD503201F)
+
+    # ---------------- Finalize Pass ----------------
+
+    def assemble(self) -> tuple[bytes, int]:
+        """Resolve all labels/rodata offsets and return (machine_code_plus_rodata, code_byte_len)."""
+        # Align rodata to 16 bytes after code
+        while (len(self.words) * 4) % 16 != 0:
+            self.nop()
+        code_len = len(self.words) * 4
+        all_labels = dict(self.labels)
+        for name, ro_off in self._rodata_labels.items():
+            all_labels[name] = code_len + ro_off
+
+        resolved = list(self.words)
+        for idx, target, patch_fn in self._fixups:
+            if target not in all_labels:
+                raise KeyError(f"Unresolved label: {target}")
+            rel_bytes = all_labels[target] - (idx * 4)
+            resolved[idx] = patch_fn(rel_bytes) & 0xFFFFFFFF
+
+        raw_code = b"".join(struct.pack("<I", w) for w in resolved)
+        return raw_code + bytes(self.rodata), code_len

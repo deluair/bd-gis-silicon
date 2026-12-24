@@ -1,0 +1,9 @@
+build/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+uv.lock
+maps/*.ppm
+data/bd_adm4_5160unions.bin
