@@ -221,6 +221,22 @@ class Arm64Asm:
     def and_reg(self, rd: int, rn: int, rm: int) -> None:
         self.emit(0x8A000000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
 
+    def bic_reg(self, rd: int, rn: int, rm: int) -> None:
+        """BIC Xd, Xn, Xm (Xd = Xn & ~Xm)."""
+        self.emit(0x8A200000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def lsl_reg(self, rd: int, rn: int, rm: int) -> None:
+        """LSLV Xd, Xn, Xm (variable left shift)."""
+        self.emit(0x9AC02000 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def rbit(self, rd: int, rn: int) -> None:
+        """RBIT Xd, Xn (reverse bit order of 64-bit register)."""
+        self.emit(0xDAC00000 | (_check_reg(rn) << 5) | _check_reg(rd))
+
+    def clz(self, rd: int, rn: int) -> None:
+        """CLZ Xd, Xn (count leading zeros of 64-bit register)."""
+        self.emit(0xDAC01000 | (_check_reg(rn) << 5) | _check_reg(rd))
+
     def orr_reg(self, rd: int, rn: int, rm: int, shift_lsl: int = 0) -> None:
         assert 0 <= shift_lsl < 64
         self.emit(0xAA000000 | (_check_reg(rm) << 16) | (shift_lsl << 10) | (_check_reg(rn) << 5) | _check_reg(rd))
@@ -505,6 +521,13 @@ class Arm64Asm:
         w = 0xACC00000 | (imm7 << 15) | (_check_reg(qt2) << 10) | (_check_reg(rn) << 5) | _check_reg(qt1)
         self.emit(w)
 
+    def stp_s(self, st1: int, st2: int, rn: int, simm_bytes: int = 0) -> None:
+        """STP St1, St2, [Xn, #simm] (paired FP32 store)."""
+        assert simm_bytes % 4 == 0 and -256 <= simm_bytes <= 252
+        imm7 = (simm_bytes // 4) & 0x7F
+        w = 0x2D000000 | (imm7 << 15) | (_check_reg(st2) << 10) | (_check_reg(rn) << 5) | _check_reg(st1)
+        self.emit(w)
+
     def ldp_s(self, st1: int, st2: int, rn: int, simm_bytes: int = 0) -> None:
         """LDP St1, St2, [Xn, #simm] (paired FP32 load)."""
         assert simm_bytes % 4 == 0 and -256 <= simm_bytes <= 252
@@ -724,11 +747,20 @@ class Arm64Asm:
     def fcmp_s(self, sn: int, sm: int) -> None:
         self.emit(0x1E202000 | (_check_reg(sm) << 16) | (_check_reg(sn) << 5))
 
+    def fcsel_s(self, sd: int, sn: int, sm: int, cond: str) -> None:
+        """FCSEL Sd, Sn, Sm, cond (branchless FP32 conditional select)."""
+        cc = COND[cond.lower()]
+        self.emit(0x1E200C00 | (_check_reg(sm) << 16) | (cc << 12) | (_check_reg(sn) << 5) | _check_reg(sd))
+
     # ---------------- NEON 128-bit FP64 SIMD (2x double per vector register) ----------------
 
     def eor_v16b(self, vd: int, vn: int, vm: int) -> None:
-        """EOR Vd.16B, Vn.16B, Vm.16B (zero a 128-bit NEON register with vd==vn==vm)."""
+        """EOR Vd.16B, Vn.16B, Vm.16B (use movi_2d_zero for dependency-breaking zeroing on Apple Silicon)."""
         self.emit(0x6E201C00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (Apple Silicon zero-idiom dependency breaker)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
 
     def and_v16b(self, vd: int, vn: int, vm: int) -> None:
         """AND Vd.16B, Vn.16B, Vm.16B."""
@@ -797,6 +829,22 @@ class Arm64Asm:
     def dup_2d_elem0(self, vd: int, vn: int) -> None:
         """DUP Vd.2D, Vn.D[0] (broadcast scalar D lane 0 into both FP64 NEON lanes)."""
         self.emit(0x4E080400 | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def dup_2d_elem1(self, vd: int, vn: int) -> None:
+        """DUP Vd.2D, Vn.D[1] (broadcast high 64-bit lane into both 2D lanes)."""
+        self.emit(0x4E180400 | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def uzp2_4s(self, vd: int, vn: int, vm: int) -> None:
+        """UZP2 Vd.4S, Vn.4S, Vm.4S (de-interleave odd 32-bit lanes from Vn, Vm)."""
+        self.emit(0x4E805800 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def uzp1_8h(self, vd: int, vn: int, vm: int) -> None:
+        """UZP1 Vd.8H, Vn.8H, Vm.8H (pack even 16-bit halfwords from Vn, Vm)."""
+        self.emit(0x4E401800 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def xtn_8b(self, vd: int, vn: int) -> None:
+        """XTN Vd.8B, Vn.8H (narrow 8x 16-bit lanes to 8x 8-bit lanes in Dd)."""
+        self.emit(0x0E212800 | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def fadd_2d(self, vd: int, vn: int, vm: int) -> None:
         """FADD Vd.2D, Vn.2D, Vm.2D"""

@@ -48,12 +48,13 @@ if [ ! -x "build/silicon_gis" ]; then
 fi
 echo "PASS: build/silicon_gis ($(wc -c < build/silicon_gis | tr -d ' ') bytes)"
 
-echo "[4/6] Compiling matched C -O3 (1T + 10T) and Metal GPU engines..."
+echo "[4/6] Compiling matched C -O3 (1T scalar, 1T symmetric NEON, MT) and Metal GPU engines..."
 command -v clang >/dev/null 2>&1 || { echo "FAIL: clang not installed" >&2; exit 1; }
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/gis_bench.c -lm -o build/c_gis
+clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/gis_bench_simd.c -lm -o build/c_gis_simd
 clang -O3 -mcpu=native -Wall -Wextra -Werror -pthread baselines/c/gis_bench_mt.c -lm -o build/c_gis_mt
 clang++ -O3 -mcpu=native -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Metal -framework Foundation metal/metal_gis_runner.mm -o build/metal_gis
-echo "PASS: build/c_gis ($(wc -c < build/c_gis | tr -d ' ') B), build/c_gis_mt ($(wc -c < build/c_gis_mt | tr -d ' ') B), build/metal_gis ($(wc -c < build/metal_gis | tr -d ' ') B)"
+echo "PASS: build/c_gis ($(wc -c < build/c_gis | tr -d ' ') B), build/c_gis_simd ($(wc -c < build/c_gis_simd | tr -d ' ') B), build/c_gis_mt ($(wc -c < build/c_gis_mt | tr -d ' ') B), build/metal_gis ($(wc -c < build/metal_gis | tr -d ' ') B)"
 
 echo "[5/6] Running ruff lint checks..."
 if command -v ruff >/dev/null 2>&1; then

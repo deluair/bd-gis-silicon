@@ -412,7 +412,14 @@ static inline double project_y_fast(const MercLatTable *tbl, double lat_deg,
     return (max_my - mercator_y_exact(lat_deg)) * scale + off_y;
 }
 
-static inline void sort_floats(float *arr, size_t n) {
+static inline void sort_floats(float * __restrict arr, size_t n) {
+    if (n == 2) {
+        float a = arr[0];
+        float b = arr[1];
+        arr[0] = (a <= b) ? a : b;
+        arr[1] = (a <= b) ? b : a;
+        return;
+    }
     for (size_t i = 1; i < n; i++) {
         float key = arr[i];
         size_t j = i;
@@ -468,17 +475,17 @@ static void *render_worker(void *arg) {
     const uint32_t n_feats = pack->hdr.n_features;
     const uint32_t n_rings = pack->hdr.n_rings;
     const uint32_t n_verts = pack->hdr.n_vertices;
-    const GisFeature *feats = pack->features;
-    const GisRing *rings = pack->rings;
-    const GisVertex *verts = pack->vertices;
-    const FeatSpan *spans = ctx->feat_spans;
-    const MercLatTable *lat_tbl = &ctx->lat_tbl;
+    const GisFeature * __restrict feats = pack->features;
+    const GisRing * __restrict rings = pack->rings;
+    const GisVertex * __restrict verts = pack->vertices;
+    const FeatSpan * __restrict spans = ctx->feat_spans;
+    const MercLatTable * __restrict lat_tbl = &ctx->lat_tbl;
     const double min_mx = ctx->min_mx;
     const double max_my = ctx->max_my;
     const double scale = ctx->scale;
     const double off_x = ctx->off_x;
     const double off_y = ctx->off_y;
-    int16_t *feat_buf = ctx->feat_buf;
+    int16_t * __restrict feat_buf = ctx->feat_buf;
 
     /* Phase 1+2 (fused): Parallel Web Mercator vertex projection + horizontal-strip scanline rasterization */
     int32_t bucket_head[RASTER_STRIP_H];
@@ -904,16 +911,16 @@ typedef struct {
 static void *pip_worker(void *arg) {
     PipCtx *ctx = (PipCtx *)arg;
     const GisPack *pack = ctx->pack;
-    const GisFeature *feats = pack->features;
-    const GisRing *rings = pack->rings;
-    const GisVertex *verts = pack->vertices;
-    const RingAccel *ring_accels = ctx->ring_accels;
-    const EdgeBlock *edge_blocks = ctx->edge_blocks;
-    const GisVertex *pts = ctx->pts;
+    const GisFeature * __restrict feats = pack->features;
+    const GisRing * __restrict rings = pack->rings;
+    const GisVertex * __restrict verts = pack->vertices;
+    const RingAccel * __restrict ring_accels = ctx->ring_accels;
+    const EdgeBlock * __restrict edge_blocks = ctx->edge_blocks;
+    const GisVertex * __restrict pts = ctx->pts;
     const uint32_t n_points = ctx->n_points;
     int32_t * __restrict out_ids = ctx->out_ids;
-    const uint32_t *cell_offsets = ctx->cell_offsets;
-    const uint32_t *cell_feats = ctx->cell_feats;
+    const uint32_t * __restrict cell_offsets = ctx->cell_offsets;
+    const uint32_t * __restrict cell_feats = ctx->cell_feats;
 
     const float g_min_lon = ctx->g_min_lon;
     const float g_max_lon = ctx->g_max_lon;

@@ -15,6 +15,7 @@ DATA_DIR = ROOT / "data"
 # Generic local path & personal email leak pattern (zero hardcoded personal tokens)
 PATH_LEAK_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|@gmail\.com")
 MOV_SP_RE = re.compile(r"\bmov\s+x\d+,\s*sp\b", re.IGNORECASE)
+SELF_EOR_RE = re.compile(r"\beor\.16b\s+(v\d+),\s*\1,\s*\1\b", re.IGNORECASE)
 
 TEXT_SUFFIXES = {
     ".py",
@@ -93,6 +94,9 @@ def test_silicon_binary_hygiene() -> None:
     prologue = insns[:16]
     bad_mov_sp = [line for line in prologue if MOV_SP_RE.search(line)]
     assert not bad_mov_sp, "forbidden mov x*, sp in entry prologue:\n" + "\n".join(bad_mov_sp)
+
+    bad_self_eor = [line for line in insns if SELF_EOR_RE.search(line)]
+    assert not bad_self_eor, "forbidden Apple Silicon non-zeroing eor.16b v,v,v:\n" + "\n".join(bad_self_eor)
 
 
 def test_data_manifest_sha256_receipts() -> None:

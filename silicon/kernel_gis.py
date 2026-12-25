@@ -128,39 +128,32 @@ def _emit_eval_subpixel_subroutine(asm: Arm64Asm) -> None:
     asm.ubfx(12, 10, 8, 8)  # x12 = G
     asm.ubfx(13, 10, 0, 8)  # x13 = B
 
-    # Check LEFT neighbor (sx - 1, sy) for ocean (-1)
-    asm.cbz(1, "_ev_coast")
-    asm.ldursh(14, 0, -2)
-    asm.tbnz(14, 63, "_ev_coast")
+    # Canvas boundary check: if sx in {0, SW-1} or sy in {0, SH-1}, out-of-bounds neighbor is ocean (-1) -> coast
+    asm.sub_imm(10, 1, 1)
+    asm.cmp_imm(10, SW - 2)
+    asm.b_cond("hs", "_ev_coast")
+    asm.sub_imm(10, 2, 1)
+    asm.cmp_imm(10, SH - 2)
+    asm.b_cond("hs", "_ev_coast")
 
-    # Check RIGHT neighbor (sx + 1, sy); keep in x14 for interior check
-    asm.movz(15, SW - 1)
-    asm.cmp(1, 15)
-    asm.b_cond("eq", "_ev_coast")
-    asm.ldrsh(14, 0, 2)
-    asm.tbnz(14, 63, "_ev_coast")
-
-    # Check UP neighbor (sx, sy - 1)
-    asm.cbz(2, "_ev_coast")
-    asm.movz(15, SW_BYTES)
-    asm.sub(10, 0, 15)
-    asm.ldrsh(10, 10, 0)
+    # Load all 4 neighbors in parallel and fuse all 4 ocean-sign checks into ONE branch:
+    # (left | right | up | down) < 0 iff at least one neighbor == -1 (ocean).
+    asm.ldursh(10, 0, -2)  # left
+    asm.ldrsh(14, 0, 2)  # right
+    asm.sub(15, 0, 19)  # x19 = SW_BYTES (6400)
+    asm.ldrsh(15, 15, 0)  # up
+    asm.orr_reg(10, 10, 14)
+    asm.orr_reg(10, 10, 15)
+    asm.add(15, 0, 19)
+    asm.ldrsh(15, 15, 0)  # down
+    asm.orr_reg(10, 10, 15)
     asm.tbnz(10, 63, "_ev_coast")
 
-    # Check DOWN neighbor (sx, sy + 1); keep in x15 for interior check
-    asm.movz(10, SH - 1)
-    asm.cmp(2, 10)
-    asm.b_cond("eq", "_ev_coast")
-    asm.movz(15, SW_BYTES)
-    asm.add(10, 0, 15)
-    asm.ldrsh(15, 10, 0)
-    asm.tbnz(15, 63, "_ev_coast")
-
-    # Interior polygon border if right != f or down != f (both >= 0 already guaranteed)
-    asm.cmp(14, 9)
-    asm.b_cond("ne", "_ev_interior")
-    asm.cmp(15, 9)
-    asm.b_cond("ne", "_ev_interior")
+    # Fuse both interior-border checks into ONE branch: ((right ^ f) | (down ^ f)) != 0
+    asm.eor_reg(14, 14, 9)
+    asm.eor_reg(15, 15, 9)
+    asm.orr_reg(14, 14, 15)
+    asm.cbnz(14, "_ev_interior")
 
     # Plain land subpixel
     asm.mov(0, 11)
@@ -368,15 +361,16 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     emit_mmap_anon(asm, 1, 9)
     asm.str(9, SP, 8)  # [SP+8] = feat_buf
 
-    # 128-bit NEON 4x-unrolled store-pair fill: 128 bytes (64 subpixels) per loop iteration!
+    # 128-bit NEON 4x-unrolled store-pair fill: 128 bytes (64 subpixels) per loop iteration (zero AGU chain!)
     asm.movi_v16b(0, 0xFF)
     asm.mov(11, 9)
     asm.mov_imm64(12, FEAT_BUF_BYTES // 128)
     asm.label("_r_fill_neg1")
-    asm.stp_q_post(0, 0, 11, 32)
-    asm.stp_q_post(0, 0, 11, 32)
-    asm.stp_q_post(0, 0, 11, 32)
-    asm.stp_q_post(0, 0, 11, 32)
+    asm.stp_q(0, 0, 11, 0)
+    asm.stp_q(0, 0, 11, 32)
+    asm.stp_q(0, 0, 11, 64)
+    asm.stp_q(0, 0, 11, 96)
+    asm.add_imm(11, 11, 128)
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_r_fill_neg1")
 
@@ -479,18 +473,19 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.ldr(4, SP, 40)  # x4 = pcur = ring_proj_ptr
     asm.mov(5, 2)  # x5 = rem = vc
 
-    # Initialize shoelace vector v12 = [0, 0] and prev_lon/lat v13/v14 = [lon0, lon0]/[lat0, lat0]
-    asm.eor_v16b(12, 12, 12)
+    # Initialize shoelace vector v12 = [0, 0] (movi.2d #0 breaks false dependency on Apple Silicon)
+    # and prev_lon/lat v13/v14 = [lon0, lon0]/[lat0, lat0]
+    asm.movi_2d_zero(12)
     asm.ldp_s(0, 1, 3, 0)
     asm.fcvt_d_s(13, 0)
     asm.fcvt_d_s(14, 1)
     asm.dup_2d_elem0(13, 13)
     asm.dup_2d_elem0(14, 14)
 
-    # 4-vertex (2x 128-bit NEON FP64) fused projection + shoelace loop!
-    asm.label("_r_proj4_loop")
+    # 4-vertex (2x 128-bit NEON FP64) fused projection + shoelace loop (bottom-tested 1-branch!)
     asm.cmp_imm(5, 4)
     asm.b_cond("lo", "_r_proj1_prep")
+    asm.label("_r_proj4_loop")
     asm.ld2_4s_post(0, 3)  # v0.4s = [lon0..3], v1.4s = [lat0..3], vptr += 32
     asm.fcvtl_2d_2s(2, 0)  # v2.2d = [lon0, lon1]
     asm.fcvtl2_2d_4s(3, 0)  # v3.2d = [lon2, lon3]
@@ -568,7 +563,8 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.st2_2d_post(2, 4)  # store (sx0, sy0), (sx1, sy1) -> pcur += 32
     asm.st2_2d_post(6, 4)  # store (sx2, sy2), (sx3, sy3) -> pcur += 32
     asm.sub_imm(5, 5, 4)
-    asm.b("_r_proj4_loop")
+    asm.cmp_imm(5, 4)
+    asm.b_cond("hs", "_r_proj4_loop")
 
     # Reduce shoelace vector v12 -> scalar d12, extract (prev_lon, prev_lat) into (d13, d14)
     asm.label("_r_proj1_prep")
@@ -576,9 +572,9 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.ext_v16b(13, 13, 13, 8)  # d13 = prev_lon (lane 1)
     asm.ext_v16b(14, 14, 14, 8)  # d14 = prev_lat (lane 1)
 
-    # Scalar tail for remaining 0..3 vertices
-    asm.label("_r_proj1_loop")
+    # Scalar tail for remaining 0..3 vertices (bottom-tested 1-branch)
     asm.cbz(5, "_r_proj_ring_done")
+    asm.label("_r_proj1_loop")
     asm.ldp_s_post(0, 1, 3, 8)
     asm.fcvt_d_s(0, 0)  # lon
     asm.fcvt_d_s(1, 1)  # lat
@@ -599,8 +595,8 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.fmul_d(7, 7, 3)  # my
     asm.fmsub_d(7, 7, 17, 20)  # sy = y_base - my * scale
     asm.stp_d_post(2, 7, 4, 16)
-    asm.sub_imm(5, 5, 1)
-    asm.b("_r_proj1_loop")
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", "_r_proj1_loop")
 
     # Accumulate ring's |s| * k_area into area_km2
     asm.label("_r_proj_ring_done")
@@ -713,19 +709,19 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.dup_v8h_gp(15, 7)  # v15.8h = 8x (int16_t)f
     asm.add_imm(17, SP, 256)  # x_cross_base
 
-    asm.label("_r_aet_y_loop")
     asm.cmp(0, 1)
     asm.b_cond("gt", "_r_feat_next")
 
-    # Append newly entering edges from bucket_head[y - fy0]
+    asm.label("_r_aet_y_loop")
+    # Append newly entering edges from bucket_head[y - fy0] (bottom-tested 1-branch)
     asm.ldrsw(9, 2, 0)
-    asm.label("_r_aet_add_loop")
     asm.tbnz(9, 63, "_r_aet_add_done")
+    asm.label("_r_aet_add_loop")
     asm.str_w_reg_lsl2(9, 4, 5)  # active[active_len] = idx
     asm.add_imm(5, 5, 1)
     asm.add(10, 3, 9, shift_lsl=5)
     asm.ldrsw(9, 10, 28)  # idx = edges[idx].next
-    asm.b("_r_aet_add_loop")
+    asm.tbz(9, 63, "_r_aet_add_loop")
     asm.label("_r_aet_add_done")
 
     asm.cbz(5, "_r_aet_y_next")
@@ -734,13 +730,11 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.scvtf_d_x(8, 0)
     asm.fadd_d(8, 8, 29)  # d8 = yc
 
-    # Sweep active edges: drop expired (y > y_end), compute FP64 x_int -> float32 x_cross[]
+    # Sweep active edges: drop expired (y > y_end), compute FP64 x_int -> float32 x_cross[] (bottom-tested)
     asm.movz(12, 0)  # n_cross = 0
     asm.movz(13, 0)  # write_pos = 0
     asm.movz(14, 0)  # k = 0
     asm.label("_r_aet_eval_loop")
-    asm.cmp(14, 5)
-    asm.b_cond("hs", "_r_aet_eval_done")
     asm.ldr_w_reg_lsl2(9, 4, 14)  # idx = active[k]
     asm.add(10, 3, 9, shift_lsl=5)  # eptr = edges_ptr + idx * 32
     asm.ldrsw(11, 10, 24)  # y_end
@@ -759,29 +753,27 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.add_imm(12, 12, 1)
     asm.label("_r_aet_eval_next")
     asm.add_imm(14, 14, 1)
-    asm.b("_r_aet_eval_loop")
-    asm.label("_r_aet_eval_done")
+    asm.cmp(14, 5)
+    asm.b_cond("lo", "_r_aet_eval_loop")
     asm.mov(5, 13)  # active_len = write_pos
 
     asm.cmp_imm(12, 2)
     asm.b_cond("lo", "_r_aet_y_next")
 
-    # Fast-path common 2-crossing case (avoids insertion sort loop overhead on ~85% of scanlines!)
+    # Branchless 2-crossing fast path (~85% of scanlines; eliminates 50/50 sort branch mispredict!)
     asm.cmp_imm(12, 2)
     asm.b_cond("ne", "_r_sort_general")
     asm.ldp_s(0, 1, 17, 0)
     asm.fcmp_s(0, 1)
-    asm.b_cond("le", "_r_sort_done")
-    asm.str_s(1, 17, 0)
-    asm.str_s(0, 17, 4)
+    asm.fcsel_s(2, 0, 1, "le")
+    asm.fcsel_s(3, 1, 0, "le")
+    asm.stp_s(2, 3, 17, 0)
     asm.b("_r_sort_done")
 
-    # General insertion-sort x_cross[0 .. n_cross - 1]
+    # General insertion-sort x_cross[0 .. n_cross - 1] (n_cross > 2 guaranteed -> bottom-tested)
     asm.label("_r_sort_general")
     asm.movz(9, 1)  # i = 1
     asm.label("_r_sort_i")
-    asm.cmp(9, 12)
-    asm.b_cond("hs", "_r_sort_done")
     asm.ldr_s_reg_lsl2(0, 17, 9)  # key = x_cross[i]
     asm.sub_imm(10, 9, 1)  # j = i - 1
     asm.label("_r_sort_j")
@@ -797,16 +789,14 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.add_imm(11, 10, 1)
     asm.str_s_reg_lsl2(0, 17, 11)
     asm.add_imm(9, 9, 1)
-    asm.b("_r_sort_i")
+    asm.cmp(9, 12)
+    asm.b_cond("lo", "_r_sort_i")
     asm.label("_r_sort_done")
 
-    # Fill even-odd span pairs into feat_buf[y * SW + x0..x1] = f using 128-bit NEON!
+    # Fill even-odd span pairs into feat_buf[y * SW + x0..x1] = f using 128-bit NEON (bottom-tested)
     asm.movz(9, 0)  # k = 0
+    asm.movz(10, 1)  # k + 1
     asm.label("_r_pair_loop")
-    asm.add_imm(10, 9, 1)
-    asm.cmp(10, 12)
-    asm.b_cond("hs", "_r_aet_y_next")
-
     asm.ldr_s_reg_lsl2(0, 17, 9)  # x_left
     asm.ldr_s_reg_lsl2(1, 17, 10)  # x_right
     asm.fcvt_d_s(0, 0)
@@ -829,13 +819,14 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.add_imm(14, 14, 1)  # count = x1 - x0 + 1
     asm.add(15, 6, 11, shift_lsl=1)  # ptr = row_ptr + x0 * 2
 
-    # 16 subpixels (32 bytes) per NEON stp q15, q15!
-    asm.label("_r_span16")
+    # 16 subpixels (32 bytes) per NEON stp q15, q15 (bottom-tested 1-branch!)
     asm.cmp_imm(14, 16)
     asm.b_cond("lo", "_r_span8")
+    asm.label("_r_span16")
     asm.stp_q_post(15, 15, 15, 32)
     asm.sub_imm(14, 14, 16)
-    asm.b("_r_span16")
+    asm.cmp_imm(14, 16)
+    asm.b_cond("hs", "_r_span16")
 
     # 8 subpixels (16 bytes)
     asm.label("_r_span8")
@@ -851,23 +842,27 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.str_d_post(15, 15, 8)
     asm.sub_imm(14, 14, 4)
 
-    # Scalar tail (0..3 subpixels)
+    # Scalar tail (0..3 subpixels, bottom-tested)
     asm.label("_r_span1")
     asm.cbz(14, "_r_pair_next")
+    asm.label("_r_span1_loop")
     asm.strh_post(7, 15, 2)
-    asm.sub_imm(14, 14, 1)
-    asm.b("_r_span1")
+    asm.subs_imm(14, 14, 1)
+    asm.b_cond("ne", "_r_span1_loop")
 
     asm.label("_r_pair_next")
     asm.add_imm(9, 9, 2)
-    asm.b("_r_pair_loop")
+    asm.add_imm(10, 9, 1)
+    asm.cmp(10, 12)
+    asm.b_cond("lo", "_r_pair_loop")
 
     asm.label("_r_aet_y_next")
     asm.add_imm(0, 0, 1)  # y++
     asm.add_imm(2, 2, 4)  # bucket_head_ptr += 4
     asm.movz(9, SW_BYTES)
     asm.add(6, 6, 9)  # row_ptr += SW_BYTES
-    asm.b("_r_aet_y_loop")
+    asm.cmp(0, 1)
+    asm.b_cond("le", "_r_aet_y_loop")
 
     asm.label("_r_feat_next")
     asm.ldr(9, SP, 80)
@@ -926,31 +921,23 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.movz(27, 0)  # oy = 0
 
     asm.label("_r_oy_loop")
-    asm.movz(9, OUT_H)
-    asm.cmp(27, 9)
-    asm.b_cond("hs", "_r_ssaa_done")
-
     asm.lsl_imm(17, 27, 1)  # sy0 = oy * 2
     asm.madd(8, 17, 19, 25)  # p00 = feat_buf + sy0 * 6400
     asm.add(16, 8, 19)  # p10 = p00 + 6400
     asm.movz(28, 0)  # ox = 0
 
     asm.label("_r_ox_loop")
-    asm.movz(9, OUT_W)
-    asm.cmp(28, 9)
-    asm.b_cond("hs", "_r_oy_next")
-
     # Load 16 int16_t subpixels from row0 and 16 from row1 (covers 8 output pixels!)
     asm.ldp_q(0, 1, 8, 0)
     asm.ldp_q(2, 3, 16, 0)
 
-    # --- Fast-Path A: 8-pixel pure ocean check (67% of canvas -> 2 stores = 24 RGB bytes!) ---
+    # --- Fast-Path A: 8-pixel pure ocean check (67% of canvas -> 1 FP->GP transfer + 2 stores!) ---
     asm.and_v16b(4, 0, 1)
     asm.and_v16b(5, 2, 3)
     asm.and_v16b(4, 4, 5)
+    asm.dup_2d_elem1(5, 4)
+    asm.and_v16b(4, 4, 5)
     asm.fmov_x_d(9, 4)
-    asm.umov_x_d1(10, 4)
-    asm.and_reg(9, 9, 10)
     asm.cmn_imm(9, 1)  # EQ iff all 32 subpixels == -1 (0xFFFF)
     asm.b_cond("ne", "_r_not_ocean8")
 
@@ -960,18 +947,18 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.add_imm(8, 8, 32)
     asm.add_imm(16, 16, 32)
     asm.add_imm(28, 28, 8)
-    asm.b("_r_ox_loop")
+    asm.cmp_imm(28, OUT_W)
+    asm.b_cond("lo", "_r_ox_loop")
+    asm.b("_r_oy_next")
 
     # --- Fast-Path B: 8-pixel pure solid-interior land block (eliminates ~90% of land calls!) ---
     asm.label("_r_not_ocean8")
     # Ensure safe 1-subpixel halo around the 16x2 block (not on canvas border)
     asm.cbz(27, "_r_mixed8")
-    asm.movz(9, OUT_H - 1)
-    asm.cmp(27, 9)
+    asm.cmp_imm(27, OUT_H - 1)
     asm.b_cond("eq", "_r_mixed8")
     asm.cbz(28, "_r_mixed8")
-    asm.movz(9, OUT_W - 8)
-    asm.cmp(28, 9)
+    asm.cmp_imm(28, OUT_W - 8)
     asm.b_cond("eq", "_r_mixed8")
 
     asm.ldrsh(9, 8, 0)  # x9 = f = feat_buf[sy0, sx]
@@ -1000,9 +987,9 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.eor_v16b(5, 3, 6)
     asm.orr_v16b(4, 4, 5)
 
+    asm.dup_2d_elem1(5, 4)
+    asm.orr_v16b(4, 4, 5)
     asm.fmov_x_d(12, 4)
-    asm.umov_x_d1(13, 4)
-    asm.orr_reg(12, 12, 13)
     asm.ldursh(13, 8, -2)
     asm.eor_reg(13, 13, 9)
     asm.orr_reg(12, 12, 13)
@@ -1051,7 +1038,9 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.add_imm(8, 8, 32)
     asm.add_imm(16, 16, 32)
     asm.add_imm(28, 28, 8)
-    asm.b("_r_ox_loop")
+    asm.cmp_imm(28, OUT_W)
+    asm.b_cond("lo", "_r_ox_loop")
+    asm.b("_r_oy_next")
 
     # --- Fast-Path C: Mixed / Border 8-pixel block (pixel-by-pixel for ox .. ox + 7) ---
     asm.label("_r_mixed8")
@@ -1059,9 +1048,9 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     # 1-pixel ocean check: both 32-bit halfword pairs == 0xFFFFFFFF
     asm.ldr_w(11, 8, 0)
     asm.ldr_w(12, 16, 0)
-    asm.and_w(11, 11, 12)
-    asm.cmn_w_imm(11, 1)
-    asm.b_cond("ne", "_r_pix1_general")
+    asm.and_w(13, 11, 12)
+    asm.cmn_w_imm(13, 1)
+    asm.b_cond("ne", "_r_pix1_chk_solid")
 
     asm.movz(9, 15)
     asm.strb_post(9, 22, 1)
@@ -1069,6 +1058,56 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.strb_post(9, 22, 1)
     asm.movz(9, 34)
     asm.strb_post(9, 22, 1)
+    asm.b("_r_pix1_next")
+
+    # 1-pixel solid interior check (avoids 4x _eval_subpixel calls on interior pixels in mixed 8-px blocks!)
+    asm.label("_r_pix1_chk_solid")
+    asm.cmp_w(11, 12)
+    asm.b_cond("ne", "_r_pix1_general")
+    asm.ldrsh(9, 8, 0)
+    asm.tbnz(9, 63, "_r_pix1_general")
+    asm.ldrsh(10, 8, 2)
+    asm.cmp(9, 10)
+    asm.b_cond("ne", "_r_pix1_general")
+    asm.cbz(27, "_r_pix1_general")
+    asm.cmp_imm(27, OUT_H - 1)
+    asm.b_cond("eq", "_r_pix1_general")
+    asm.cbz(28, "_r_pix1_general")
+    asm.cmp_imm(28, OUT_W - 1)
+    asm.b_cond("eq", "_r_pix1_general")
+
+    # Verify all 8 halo neighbors == f (row_up pair, row_dn pair, left/right 4 halfwords)
+    asm.sub(10, 8, 19)
+    asm.ldr_w(13, 10, 0)
+    asm.eor_w(13, 13, 11)
+    asm.add(10, 16, 19)
+    asm.ldr_w(14, 10, 0)
+    asm.eor_w(14, 14, 11)
+    asm.orr_w(13, 13, 14)
+    asm.ldursh(14, 8, -2)
+    asm.eor_reg(14, 14, 9)
+    asm.orr_reg(13, 13, 14)
+    asm.ldrsh(14, 8, 4)
+    asm.eor_reg(14, 14, 9)
+    asm.orr_reg(13, 13, 14)
+    asm.ldursh(14, 16, -2)
+    asm.eor_reg(14, 14, 9)
+    asm.orr_reg(13, 13, 14)
+    asm.ldrsh(14, 16, 4)
+    asm.eor_reg(14, 14, 9)
+    asm.orr_reg(13, 13, 14)
+    asm.cbnz(13, "_r_pix1_general")
+
+    # Plain interior pixel: emit RGB directly
+    asm.add(10, 26, 9, shift_lsl=5)
+    asm.ldr_w(10, 10, 28)
+    asm.ubfx(11, 10, 16, 8)
+    asm.strb_post(11, 22, 1)
+    asm.ubfx(12, 10, 8, 8)
+    asm.strb_post(12, 22, 1)
+    asm.ubfx(13, 10, 0, 8)
+    asm.strb_post(13, 22, 1)
+    asm.add_imm(23, 23, 1)  # land_pixels++
     asm.b("_r_pix1_next")
 
     asm.label("_r_pix1_general")
@@ -1125,12 +1164,11 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.lsr_imm(6, 6, 2)
     asm.strb_post(6, 22, 1)
 
-    asm.tbz(7, 0, "_r_no_land_inc")
-    asm.add_imm(23, 23, 1)
-    asm.label("_r_no_land_inc")
-    asm.tbz(7, 1, "_r_no_border_inc")
-    asm.add_imm(24, 24, 1)
-    asm.label("_r_no_border_inc")
+    # Branchless land/border pixel count increments
+    asm.ubfx(9, 7, 0, 1)
+    asm.add(23, 23, 9)
+    asm.ubfx(9, 7, 1, 1)
+    asm.add(24, 24, 9)
 
     asm.label("_r_pix1_next")
     asm.add_imm(8, 8, 4)
@@ -1138,11 +1176,13 @@ def _emit_render_mode(asm: Arm64Asm) -> None:
     asm.add_imm(28, 28, 1)
     asm.ubfx(9, 28, 0, 3)  # loop until ox reaches next multiple of 8
     asm.cbnz(9, "_r_pix1_loop")
-    asm.b("_r_ox_loop")
+    asm.cmp_imm(28, OUT_W)
+    asm.b_cond("lo", "_r_ox_loop")
 
     asm.label("_r_oy_next")
     asm.add_imm(27, 27, 1)
-    asm.b("_r_oy_loop")
+    asm.cmp_imm(27, OUT_H)
+    asm.b_cond("lo", "_r_oy_loop")
 
     asm.label("_r_ssaa_done")
     asm.str(23, SP, 64)  # land_pixels
@@ -1191,23 +1231,21 @@ def _emit_pip_test_feat_subroutine(asm: Arm64Asm) -> None:
     Inputs:
       x14 = fid (candidate feature index)
       s20 = py (FP32), d21 = (double)px, d22 = (double)py, v24.4s = dup(py)
-      x13 = constant 1
       x26 = feat_ptr, x27 = ring_ptr, x28 = vert_ptr
     Output:
       x6  = inside (0 or 1)
-    Preserves: x0..x5, x12, x13, x16, x17, x19..x28, v19..v24, LR.
-    Clobbers:  x6..x11, x14, x15, v0..v18.
+    Preserves: x0..x5, x12, x16, x17, x19..x28, v19..v31, LR.
+    Clobbers:  x6..x11, x13..x15, v0..v18.
     """
     asm.label("_pip_test_feat")
     asm.movz(6, 0)  # inside = 0
     asm.add(9, 26, 14, shift_lsl=5)  # f_rec = feat_ptr + fid * 32
     asm.ldr_w(7, 9, 0)  # r = ring_start
     asm.ldr_w(8, 9, 4)  # ring_count
+    asm.cbz(8, "_ptf_done")
     asm.add(8, 7, 8)  # ring_end
 
     asm.label("_ptf_ring_loop")
-    asm.cmp(7, 8)
-    asm.b_cond("hs", "_ptf_done")
     asm.add(9, 27, 7, shift_lsl=4)  # ring_rec = ring_ptr + r * 16
     asm.ldr_w(10, 9, 4)  # vs
     asm.ldr_w(11, 9, 8)  # vc
@@ -1222,43 +1260,48 @@ def _emit_pip_test_feat_subroutine(asm: Arm64Asm) -> None:
     asm.dup_v4s_elem0(18, 1)
     asm.fcmgt_4s(18, 18, 24)
 
-    # 8-edge 128-bit NEON SIMD straddle rejection loop (~98% of chunks skip in 13 insns!)
-    asm.label("_ptf_e8_loop")
+    # 8-edge 128-bit NEON SIMD straddle rejection loop (parallel offset ldp_q + uzp2.4s, 1 FP->GP transfer!)
     asm.cmp_imm(11, 8)
     asm.b_cond("lo", "_ptf_tail_prep")
-    asm.ld2_4s_post(0, 10)  # v0 = [x1..x4], v1 = [y1..y4], vptr += 32
-    asm.ld2_4s_post(4, 10)  # v4 = [x5..x8], v5 = [y5..y8], vptr += 32
+    asm.label("_ptf_e8_loop")
+    asm.ldp_q(0, 1, 10, 0)  # (x1,y1,x2,y2), (x3,y3,x4,y4)
+    asm.ldp_q(4, 5, 10, 32)  # (x5,y5,x6,y6), (x7,y7,x8,y8)
+    asm.add_imm(10, 10, 64)
+    asm.uzp2_4s(1, 0, 1)  # v1 = [y1, y2, y3, y4]
+    asm.uzp2_4s(5, 4, 5)  # v5 = [y5, y6, y7, y8]
     asm.fcmgt_4s(2, 1, 24)  # v2 = [a1..a4]
-    asm.fcmgt_4s(6, 5, 24)  # v6 = [a5..a8]
     asm.ext_v16b(3, 18, 2, 12)  # v3 = [a0, a1, a2, a3]
-    asm.ext_v16b(7, 2, 6, 12)  # v7 = [a4, a5, a6, a7]
-    asm.eor_v16b(3, 3, 2)  # v3 = straddle[0..3]
-    asm.eor_v16b(7, 7, 6)  # v7 = straddle[4..7]
-    asm.orr_v16b(18, 6, 6)  # v18 lane 3 = a8 for next chunk
-    asm.orr_v16b(3, 3, 7)  # combine all 8 edge masks
-    asm.fmov_x_d(14, 3)
-    asm.umov_x_d1(15, 3)
-    asm.orr_reg(14, 14, 15)
+    asm.fcmgt_4s(18, 5, 24)  # v18 = [a5..a8] (in-place update for next chunk!)
+    asm.ext_v16b(7, 2, 18, 12)  # v7 = [a4, a5, a6, a7]
+    asm.eor_v16b(3, 3, 2)  # v3 = straddle[0..3] (preserved for exact bitmask dispatch!)
+    asm.eor_v16b(7, 7, 18)  # v7 = straddle[4..7] (preserved for exact bitmask dispatch!)
+    asm.orr_v16b(6, 3, 7)  # combine all 8 edge masks into v6
+    asm.dup_2d_elem1(2, 6)
+    asm.orr_v16b(6, 6, 2)
+    asm.fmov_x_d(14, 6)  # single FP->GP transfer
     asm.cbnz(14, "_ptf_e8_slow")
 
     asm.label("_ptf_e8_next")
     asm.sub_imm(11, 11, 8)
-    asm.b("_ptf_e8_loop")
+    asm.cmp_imm(11, 8)
+    asm.b_cond("hs", "_ptf_e8_loop")
+    asm.b("_ptf_tail_prep")
 
-    # Exact FP64 crossing pass over the 8 edges in a chunk that had >= 1 straddle
+    # Exact bitmask-dispatched FP64 crossing pass: touches ONLY straddling edges (1-2 of 8), zero scalar fcmp_s!
     asm.label("_ptf_e8_slow")
-    asm.sub_imm(10, 10, 64)  # rewind vptr to v[k+1]
-    asm.sub_imm(9, 10, 8)  # &v[k]
-    asm.ldp_s(0, 1, 9, 0)  # x0, y0
-    asm.fcmp_s(1, 20)
-    asm.cset(14, "gt")  # above0
-    asm.movz(9, 8)
-    asm.label("_ptf_s8_loop")
-    asm.ldp_s_post(2, 3, 10, 8)
-    asm.fcmp_s(3, 20)
-    asm.cset(15, "gt")
-    asm.cmp(14, 15)
-    asm.b_cond("eq", "_ptf_s8_next")
+    asm.uzp1_8h(6, 3, 7)  # v6.8h = 8x 16-bit straddle masks (0xFFFF or 0x0000)
+    asm.xtn_8b(6, 6)  # d6    = 8x 8-bit straddle masks (byte k = 0xFF iff edge k straddles)
+    asm.fmov_x_d(14, 6)  # x14   = 8-byte straddle bitmask
+    asm.sub_imm(9, 10, 72)  # x9    = base = &v[chunk_start] (x10 was advanced +64)
+    asm.label("_ptf_s8_hit")
+    asm.rbit(15, 14)
+    asm.clz(15, 15)  # x15 = lowest set bit = 8*k = exact byte offset of edge k from base!
+    asm.movz(13, 0xFF)
+    asm.lsl_reg(13, 13, 15)
+    asm.bic_reg(14, 14, 13)  # clear byte k from mask
+    asm.add(15, 9, 15)  # &v[chunk_start + k]
+    asm.ldp_s(0, 1, 15, 0)  # x0, y0
+    asm.ldp_s(2, 3, 15, 8)  # x1, y1
     asm.fcvt_d_s(4, 0)
     asm.fcvt_d_s(5, 1)
     asm.fcvt_d_s(6, 2)
@@ -1269,15 +1312,11 @@ def _emit_pip_test_feat_subroutine(asm: Arm64Asm) -> None:
     asm.fmul_d(8, 8, 9)
     asm.fdiv_d(8, 8, 10)
     asm.fadd_d(8, 4, 8)
-    asm.fcmp_d(21, 8)
-    asm.b_cond("ge", "_ptf_s8_next")
+    # Branchless crossing toggle: inside ^= (x_int > qx)
+    asm.fcmp_d(8, 21)
+    asm.cset(13, "gt")
     asm.eor_reg(6, 6, 13)
-    asm.label("_ptf_s8_next")
-    asm.fmov_s(0, 2)
-    asm.fmov_s(1, 3)
-    asm.mov(14, 15)
-    asm.subs_imm(9, 9, 1)
-    asm.b_cond("ne", "_ptf_s8_loop")
+    asm.cbnz(14, "_ptf_s8_hit")
     asm.b("_ptf_e8_next")
 
     # Scalar tail for remaining 0..7 edges
@@ -1303,8 +1342,8 @@ def _emit_pip_test_feat_subroutine(asm: Arm64Asm) -> None:
     asm.fmul_d(8, 8, 9)
     asm.fdiv_d(8, 8, 10)
     asm.fadd_d(8, 4, 8)
-    asm.fcmp_d(21, 8)
-    asm.b_cond("ge", "_ptf_tail_next")
+    asm.fcmp_d(8, 21)
+    asm.cset(13, "gt")
     asm.eor_reg(6, 6, 13)
     asm.label("_ptf_tail_next")
     asm.fmov_s(0, 2)
@@ -1315,14 +1354,15 @@ def _emit_pip_test_feat_subroutine(asm: Arm64Asm) -> None:
 
     asm.label("_ptf_ring_next")
     asm.add_imm(7, 7, 1)
-    asm.b("_ptf_ring_loop")
+    asm.cmp(7, 8)
+    asm.b_cond("lo", "_ptf_ring_loop")
 
     asm.label("_ptf_done")
     asm.ret()
 
 
 def _emit_pip_mode(asm: Arm64Asm) -> None:
-    """Emit `_mode_pip`: 4-wide NEON SoA BBox + 8-wide NEON exact ray-casting spatial join.
+    """Emit `_mode_pip`: 8-feature (2x4-wide) NEON SoA BBox + 8-wide NEON exact ray-casting spatial join.
 
     CLI: ./build/silicon_gis pip <pack.bin> <points.bin> <out_ids.bin>
     Stack layout (64 bytes):
@@ -1369,17 +1409,14 @@ def _emit_pip_mode(asm: Arm64Asm) -> None:
     emit_mmap_anon(asm, 1, 10)
     asm.str(10, SP, 16)  # out_ids
 
-    # Build L1-resident 4-wide SoA BBox array: 64 bytes per 4 features
-    #   [+0..15]:  min_lon[0..3]
-    #   [+16..31]: max_lon[0..3]
-    #   [+32..47]: min_lat[0..3]
-    #   [+48..63]: max_lat[0..3]
-    asm.add_imm(22, 23, 3)
-    asm.lsr_imm(22, 22, 2)  # x22 = n_blocks = ceil(n_features / 4)
-    asm.lsl_imm(1, 22, 6)  # n_blocks * 64 bytes
-    asm.cmp_imm(1, 64)
+    # Build L1-resident 4-wide SoA BBox array padded to 8-feature (128B) chunks:
+    #   64 bytes per 4 features: [min_lon[4], max_lon[4], min_lat[4], max_lat[4]]
+    asm.add_imm(22, 23, 7)
+    asm.lsr_imm(22, 22, 3)  # x22 = n_blk8 = ceil(n_features / 8)
+    asm.lsl_imm(1, 22, 7)  # n_blk8 * 128 bytes
+    asm.cmp_imm(1, 128)
     asm.b_cond("hs", "_pip_bbox_sz_ok")
-    asm.movz(1, 64)
+    asm.movz(1, 128)
     asm.label("_pip_bbox_sz_ok")
     emit_mmap_anon(asm, 1, 21)  # x21 = bbox_soa
 
@@ -1387,7 +1424,7 @@ def _emit_pip_mode(asm: Arm64Asm) -> None:
     asm.ldr_s_lit(11, "c_f32_ninf")
     asm.movz(4, 0)  # f = 0
     asm.mov(5, 21)  # dst = bbox_soa
-    asm.mov(6, 22)  # blk_rem = n_blocks
+    asm.lsl_imm(6, 22, 1)  # blk4_rem = n_blk8 * 2
     asm.cbz(6, "_pip_pack_done")
 
     asm.label("_pip_pack_blk")
@@ -1426,16 +1463,12 @@ def _emit_pip_mode(asm: Arm64Asm) -> None:
     #   x16 = pts_cur (advances +8 per point)
     #   x17 = out_cur (advances +4 per point)
     #   x0  = pt_rem  (counts down from n_points)
-    #   x1  = matched
-    #   x2  = unmatched
-    #   x13 = constant 1 (for EOR toggle)
-    #   x21 = bbox_soa, x22 = n_blocks
+    #   x2  = unmatched (matched derived as n_points - unmatched at end)
+    #   x21 = bbox_soa, x22 = n_blk8
     asm.ldr(16, SP, 0)  # pts_cur
     asm.ldr(17, SP, 16)  # out_cur
     asm.ldr(0, SP, 8)  # pt_rem = n_points
-    asm.movz(1, 0)  # matched = 0
     asm.movz(2, 0)  # unmatched = 0
-    asm.movz(13, 1)  # constant 1
 
     asm.cbz(0, "_pip_done")
 
@@ -1447,35 +1480,53 @@ def _emit_pip_mode(asm: Arm64Asm) -> None:
     asm.fcvt_d_s(22, 20)  # d22 = (double)py
 
     asm.movn(3, 0)  # x3 = best_id = -1
-    asm.movz(4, 0)  # x4 = f_base = 0
     asm.mov(5, 21)  # x5 = bbox_cur = bbox_soa
-    asm.mov(12, 22)  # x12 = blk_rem = n_blocks
+    asm.mov(12, 22)  # x12 = blk8_rem = n_blk8
     asm.cbz(12, "_pip_feat_done")
 
-    # 4-wide NEON SoA BBox filter (1 cache line = 4 features per 12 instructions, zero mispredicts!)
+    # 8-feature (2x4-wide) NEON SoA BBox filter: parallel offset loads, 1 FP->GP transfer & 1 branch per 8 features!
     asm.label("_pip_blk_loop")
-    asm.ldp_q_post(0, 1, 5, 32)  # q0 = min_lon[0..3], q1 = max_lon[0..3]
-    asm.ldp_q_post(2, 3, 5, 32)  # q2 = min_lat[0..3], q3 = max_lat[0..3]
+    asm.ldp_q(0, 1, 5, 0)  # blk A: min_lon[0..3], max_lon[0..3]
+    asm.ldp_q(2, 3, 5, 32)  # blk A: min_lat[0..3], max_lat[0..3]
+    asm.ldp_q(4, 5, 5, 64)  # blk B: min_lon[4..7], max_lon[4..7]
+    asm.ldp_q(6, 7, 5, 96)  # blk B: min_lat[4..7], max_lat[4..7]
+    asm.add_imm(5, 5, 128)
     asm.fcmge_4s(0, 23, 0)  # px >= min_lon
     asm.fcmge_4s(1, 1, 23)  # max_lon >= px
     asm.fcmge_4s(2, 24, 2)  # py >= min_lat
     asm.fcmge_4s(3, 3, 24)  # max_lat >= py
+    asm.fcmge_4s(4, 23, 4)
+    asm.fcmge_4s(5, 5, 23)
+    asm.fcmge_4s(6, 24, 6)
+    asm.fcmge_4s(7, 7, 24)
     asm.and_v16b(0, 0, 1)
     asm.and_v16b(2, 2, 3)
-    asm.and_v16b(0, 0, 2)
-    asm.fmov_x_d(24, 0)  # x24 = lane0 (low32) | lane1 (high32)
-    asm.umov_x_d1(25, 0)  # x25 = lane2 (low32) | lane3 (high32)
-    asm.orr_reg(11, 24, 25)
-    asm.cbnz(11, "_pip_blk_hit")
+    asm.and_v16b(4, 4, 5)
+    asm.and_v16b(6, 6, 7)
+    asm.and_v16b(0, 0, 2)  # v0 = maskA[0..3]
+    asm.and_v16b(4, 4, 6)  # v4 = maskB[4..7]
+
+    asm.orr_v16b(1, 0, 4)  # combined 8-feature mask
+    asm.dup_2d_elem1(2, 1)
+    asm.orr_v16b(1, 1, 2)
+    asm.fmov_x_d(11, 1)  # single FP->GP transfer for 8 features!
+    asm.cbnz(11, "_pip_blk8_hit")
 
     asm.label("_pip_blk_next")
-    asm.add_imm(4, 4, 4)
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_pip_blk_loop")
     asm.b("_pip_feat_done")
 
-    # At least one of the 4 features passed BBox -> exact 8-wide NEON ray-cast in feature order
-    asm.label("_pip_blk_hit")
+    # At least one of the 8 features passed BBox -> exact 8-wide NEON ray-cast in feature order
+    asm.label("_pip_blk8_hit")
+    asm.sub(4, 22, 12)
+    asm.lsl_imm(4, 4, 3)  # x4 = f_base = (n_blk8 - blk8_rem) * 8
+    asm.orr_v16b(25, 4, 4)  # preserve maskB in callee-saved v25
+    asm.fmov_x_d(24, 0)  # maskA lanes 0, 1
+    asm.umov_x_d1(25, 0)  # maskA lanes 2, 3
+    asm.orr_reg(11, 24, 25)
+    asm.cbz(11, "_pip_blkB")
+
     asm.tbz(24, 0, "_pip_lane1")
     asm.mov(14, 4)
     asm.bl("_pip_test_feat")
@@ -1500,25 +1551,61 @@ def _emit_pip_mode(asm: Arm64Asm) -> None:
     asm.b("_pip_feat_done")
 
     asm.label("_pip_lane3")
+    asm.tbz(25, 32, "_pip_blkB")
+    asm.add_imm(14, 4, 3)
+    asm.bl("_pip_test_feat")
+    asm.cbz(6, "_pip_blkB")
+    asm.add_imm(3, 4, 3)
+    asm.b("_pip_feat_done")
+
+    asm.label("_pip_blkB")
+    asm.fmov_x_d(24, 25)  # maskB lanes 4, 5 (from v25)
+    asm.umov_x_d1(25, 25)  # maskB lanes 6, 7 (from v25)
+    asm.orr_reg(11, 24, 25)
+    asm.cbz(11, "_pip_blk_next")
+    asm.add_imm(4, 4, 4)  # f_base += 4
+
+    asm.tbz(24, 0, "_pip_lane5")
+    asm.mov(14, 4)
+    asm.bl("_pip_test_feat")
+    asm.cbz(6, "_pip_lane5")
+    asm.mov(3, 4)
+    asm.b("_pip_feat_done")
+
+    asm.label("_pip_lane5")
+    asm.tbz(24, 32, "_pip_lane6")
+    asm.add_imm(14, 4, 1)
+    asm.bl("_pip_test_feat")
+    asm.cbz(6, "_pip_lane6")
+    asm.add_imm(3, 4, 1)
+    asm.b("_pip_feat_done")
+
+    asm.label("_pip_lane6")
+    asm.tbz(25, 0, "_pip_lane7")
+    asm.add_imm(14, 4, 2)
+    asm.bl("_pip_test_feat")
+    asm.cbz(6, "_pip_lane7")
+    asm.add_imm(3, 4, 2)
+    asm.b("_pip_feat_done")
+
+    asm.label("_pip_lane7")
     asm.tbz(25, 32, "_pip_blk_next")
     asm.add_imm(14, 4, 3)
     asm.bl("_pip_test_feat")
     asm.cbz(6, "_pip_blk_next")
     asm.add_imm(3, 4, 3)
 
+    # Branchless unmatched count (eliminates 45/55 random branch mispredict across 100k GPS points!)
     asm.label("_pip_feat_done")
     asm.str_w_post(3, 17, 4)  # out_ids[i] = (int32_t)best_id
-    asm.tbnz(3, 63, "_pip_inc_unmatched")
-    asm.add_imm(1, 1, 1)  # matched++
-    asm.b("_pip_pt_next")
-    asm.label("_pip_inc_unmatched")
-    asm.add_imm(2, 2, 1)  # unmatched++
-
-    asm.label("_pip_pt_next")
+    asm.lsr_imm(9, 3, 63)  # 1 iff best_id == -1 else 0
+    asm.add(2, 2, 9)  # unmatched += (best_id < 0)
     asm.subs_imm(0, 0, 1)
     asm.b_cond("ne", "_pip_pt_loop")
 
     asm.label("_pip_done")
+    asm.ldr(1, SP, 8)  # n_points
+    asm.sub(1, 1, 2)  # matched = n_points - unmatched
     asm.str(1, SP, 24)  # matched
     asm.str(2, SP, 32)  # unmatched
 

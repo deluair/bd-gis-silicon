@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 SILICON_BIN = ROOT / "build" / "silicon_gis"
 C_BIN = ROOT / "build" / "c_gis"
+C_SIMD_BIN = ROOT / "build" / "c_gis_simd"
 C_MT_BIN = ROOT / "build" / "c_gis_mt"
 METAL_BIN = ROOT / "build" / "metal_gis"
 
@@ -40,8 +41,8 @@ def _read_ppm(path: Path) -> np.ndarray:
 
 @pytest.mark.parametrize(
     "bin_path",
-    [SILICON_BIN, C_BIN, C_MT_BIN, METAL_BIN],
-    ids=["silicon_gis", "c_gis", "c_gis_mt", "metal_gis"],
+    [SILICON_BIN, C_BIN, C_SIMD_BIN, C_MT_BIN, METAL_BIN],
+    ids=["silicon_gis", "c_gis", "c_gis_simd", "c_gis_mt", "metal_gis"],
 )
 def test_cli_error_exits(bin_path: Path, tmp_path: Path) -> None:
     if not bin_path.is_file():
@@ -90,7 +91,7 @@ def test_render_pixel_parity_arm64_vs_c(pack_name: str, tmp_path: Path) -> None:
     assert exact_pct == 100.0, f"{pack_name}: exact pixel match {exact_pct:.6f}% != 100.0%"
     assert max_diff == 0, f"{pack_name}: expected bit-exact match, got max_diff={max_diff}"
 
-    for extra_bin in (C_MT_BIN, METAL_BIN):
+    for extra_bin in (C_SIMD_BIN, C_MT_BIN, METAL_BIN):
         out_e = tmp_path / f"{extra_bin.name}.ppm"
         re_run = subprocess.run([str(extra_bin), "render", str(pack), str(out_e)], capture_output=True, text=True, check=False)
         assert re_run.returncode == 0, f"{extra_bin.name} failed: {re_run.stderr}"
@@ -127,7 +128,7 @@ def test_pip_exact_match_arm64_vs_c(pack_name: str, tmp_path: Path) -> None:
     exact_pct = float(np.count_nonzero(a == b)) * 100.0 / a.size
     assert exact_pct == 100.0, f"{pack_name}: PIP exact match {exact_pct:.5f}% != 100.0%"
 
-    for extra_bin in (C_MT_BIN, METAL_BIN):
+    for extra_bin in (C_SIMD_BIN, C_MT_BIN, METAL_BIN):
         out_e = tmp_path / f"{extra_bin.name}_ids.bin"
         re_run = subprocess.run([str(extra_bin), "pip", str(pack), str(pts), str(out_e)], capture_output=True, text=True, check=False)
         assert re_run.returncode == 0, f"{extra_bin.name} pip failed: {re_run.stderr}"

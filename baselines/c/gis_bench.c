@@ -212,7 +212,14 @@ static inline double mercator_y(double lat_deg) {
     return log(tan((M_PI * 0.25) + lat_deg * (M_PI / 360.0)));
 }
 
-static inline void sort_floats(float *arr, size_t n) {
+static inline void sort_floats(float * __restrict arr, size_t n) {
+    if (n == 2) {
+        float a = arr[0];
+        float b = arr[1];
+        arr[0] = (a <= b) ? a : b;
+        arr[1] = (a <= b) ? b : a;
+        return;
+    }
     for (size_t i = 1; i < n; i++) {
         float key = arr[i];
         size_t j = i;
@@ -253,8 +260,8 @@ static int cmd_render(const char *pack_path, const char *out_ppm_path) {
     }
 
     const size_t total_sub = (size_t)SW * (size_t)SH;
-    int16_t *feat_buf = (int16_t *)malloc(total_sub * sizeof(int16_t));
-    uint8_t *out_rgb = (uint8_t *)malloc((size_t)OUT_W * (size_t)OUT_H * 3);
+    int16_t * __restrict feat_buf = (int16_t *)malloc(total_sub * sizeof(int16_t));
+    uint8_t * __restrict out_rgb = (uint8_t *)malloc((size_t)OUT_W * (size_t)OUT_H * 3);
     if (!feat_buf || !out_rgb) {
         fprintf(stderr, "error: out of memory allocating raster buffers\n");
         free(feat_buf);
@@ -279,14 +286,17 @@ static int cmd_render(const char *pack_path, const char *out_ppm_path) {
     const double off_x = ((double)SW - span_x * scale) * 0.5;
     const double off_y = ((double)SH - span_y * scale) * 0.5;
 
-    /* Reusable edge-bucket arrays for O(V + filled_pixels) local-bbox scanline fill */
-    int32_t *bucket_head = (int32_t *)malloc((size_t)SH * sizeof(int32_t));
+    /* Reusable edge-bucket and active-edge arrays for O(V + filled_pixels) local-bbox scanline fill */
+    int32_t * __restrict bucket_head = (int32_t *)malloc((size_t)SH * sizeof(int32_t));
     size_t edge_cap = 1024;
     Edge *edges = (Edge *)malloc(edge_cap * sizeof(Edge));
+    size_t active_cap = 1024;
+    int32_t *active = (int32_t *)malloc(active_cap * sizeof(int32_t));
     FloatVec xs = {NULL, 0, 0};
 
-    if (!bucket_head || !edges) {
+    if (!bucket_head || !edges || !active) {
         fprintf(stderr, "error: out of memory allocating scanline scratch\n");
+        free(active);
         free(xs.items);
         free(edges);
         free(bucket_head);
@@ -331,16 +341,23 @@ static int cmd_render(const char *pack_path, const char *out_ppm_path) {
             if (ring->vert_count < 3) continue;
             if ((uint64_t)ring->vert_start + ring->vert_count > pack.hdr.n_vertices) continue;
 
-            const GisVertex *verts = &pack.vertices[ring->vert_start];
+            const GisVertex * __restrict verts = &pack.vertices[ring->vert_start];
             uint32_t vc = ring->vert_count;
 
-            double px0 = (mercator_x((double)verts[0].lon) - min_mx) * scale + off_x;
-            double py0 = (max_my - mercator_y((double)verts[0].lat)) * scale + off_y;
+            const double first_x = (mercator_x((double)verts[0].lon) - min_mx) * scale + off_x;
+            const double first_y = (max_my - mercator_y((double)verts[0].lat)) * scale + off_y;
+            double px0 = first_x;
+            double py0 = first_y;
 
             for (uint32_t i = 0; i < vc; i++) {
-                uint32_t j = (i + 1 < vc) ? (i + 1) : 0;
-                double px1 = (mercator_x((double)verts[j].lon) - min_mx) * scale + off_x;
-                double py1 = (max_my - mercator_y((double)verts[j].lat)) * scale + off_y;
+                double px1, py1;
+                if (i + 1 < vc) {
+                    px1 = (mercator_x((double)verts[i + 1].lon) - min_mx) * scale + off_x;
+                    py1 = (max_my - mercator_y((double)verts[i + 1].lat)) * scale + off_y;
+                } else {
+                    px1 = first_x;
+                    py1 = first_y;
+                }
 
                 double ex0 = px0, ey0 = py0, ex1 = px1, ey1 = py1;
                 px0 = px1;
@@ -364,6 +381,7 @@ static int cmd_render(const char *pack_path, const char *out_ppm_path) {
                     Edge *ne = (Edge *)realloc(edges, edge_cap * sizeof(Edge));
                     if (!ne) {
                         fprintf(stderr, "error: out of memory growing edge buffer\n");
+                        free(active);
                         free(xs.items);
                         free(edges);
                         free(bucket_head);
@@ -392,18 +410,22 @@ static int cmd_render(const char *pack_path, const char *out_ppm_path) {
             continue;
         }
 
-        /* Active edge scanline sweep inside [fy0, fy1] */
-        int32_t active_cap = (int32_t)(edge_len < 128 ? 128 : edge_len);
-        int32_t *active = (int32_t *)malloc((size_t)active_cap * sizeof(int32_t));
-        if (!active) {
-            fprintf(stderr, "error: out of memory allocating active edges\n");
-            free(xs.items);
-            free(edges);
-            free(bucket_head);
-            free(feat_buf);
-            free(out_rgb);
-            free(pack.raw);
-            return 2;
+        /* Active edge scanline sweep inside [fy0, fy1] (reuse active buffer across features) */
+        if (edge_len > active_cap) {
+            active_cap = edge_len * 2;
+            int32_t *na = (int32_t *)realloc(active, active_cap * sizeof(int32_t));
+            if (!na) {
+                fprintf(stderr, "error: out of memory allocating active edges\n");
+                free(active);
+                free(xs.items);
+                free(edges);
+                free(bucket_head);
+                free(feat_buf);
+                free(out_rgb);
+                free(pack.raw);
+                return 2;
+            }
+            active = na;
         }
         int32_t active_len = 0;
 
@@ -432,7 +454,7 @@ static int cmd_render(const char *pack_path, const char *out_ppm_path) {
             if (xs.len < 2) continue;
             sort_floats(xs.items, xs.len);
 
-            int16_t *row = &feat_buf[(size_t)y * (size_t)SW];
+            int16_t * __restrict row = &feat_buf[(size_t)y * (size_t)SW];
             int16_t fid16 = (int16_t)fid;
             for (size_t k = 0; k + 1 < xs.len; k += 2) {
                 int x_start = (int)ceil((double)xs.items[k] - 0.5);
@@ -444,29 +466,60 @@ static int cmd_render(const char *pack_path, const char *out_ppm_path) {
                 }
             }
         }
-        free(active);
     }
 
+    free(active);
     free(xs.items);
     free(edges);
     free(bucket_head);
 
     /* Resolve colors + coastline/interior border blending + 2x2 SSAA box filter */
-    const GisFeature *feats = pack.features;
+    const GisFeature * __restrict feats = pack.features;
     for (int oy = 0; oy < OUT_H; oy++) {
         const int sy0 = oy * 2;
         const int sy1 = sy0 + 1;
-        uint8_t *dst = &out_rgb[(size_t)oy * (size_t)OUT_W * 3];
+        const int16_t * __restrict row0 = &feat_buf[(size_t)sy0 * (size_t)SW];
+        const int16_t * __restrict row1 = &feat_buf[(size_t)sy1 * (size_t)SW];
+        const int16_t * __restrict row_u0 = (sy0 > 0) ? &feat_buf[(size_t)(sy0 - 1) * (size_t)SW] : NULL;
+        const int16_t * __restrict row_d1 = (sy1 + 1 < SH) ? &feat_buf[(size_t)(sy1 + 1) * (size_t)SW] : NULL;
+        uint8_t * __restrict dst = &out_rgb[(size_t)oy * (size_t)OUT_W * 3];
 
         for (int ox = 0; ox < OUT_W; ox++) {
             const int sx0 = ox * 2;
+            const int16_t f00 = row0[sx0];
+            const int16_t f01 = row0[sx0 + 1];
+            const int16_t f10 = row1[sx0];
+            const int16_t f11 = row1[sx0 + 1];
+
+            /* Fast path 1: pure ocean 2x2 block (~66% of pixels) */
+            if ((f00 & f01 & f10 & f11) < 0) {
+                dst[ox * 3 + 0] = OCEAN_R;
+                dst[ox * 3 + 1] = OCEAN_G;
+                dst[ox * 3 + 2] = OCEAN_B;
+                continue;
+            }
+
+            /* Fast path 2: uniform interior 2x2 block (no boundary/coastline) */
+            if (f00 >= 0 && f00 == f01 && f00 == f10 && f00 == f11 &&
+                sx0 > 0 && sx0 + 2 < SW && row_u0 && row_d1) {
+                if (row0[sx0 - 1] == f00 && row0[sx0 + 2] == f00 &&
+                    row1[sx0 - 1] == f00 && row1[sx0 + 2] == f00 &&
+                    row_u0[sx0] == f00 && row_u0[sx0 + 1] == f00 &&
+                    row_d1[sx0] == f00 && row_d1[sx0 + 1] == f00) {
+                    uint32_t rgb = feats[f00].color_rgb;
+                    dst[ox * 3 + 0] = (uint8_t)((rgb >> 16) & 0xFF);
+                    dst[ox * 3 + 1] = (uint8_t)((rgb >> 8) & 0xFF);
+                    dst[ox * 3 + 2] = (uint8_t)(rgb & 0xFF);
+                    continue;
+                }
+            }
+
             int sum_r = 0, sum_g = 0, sum_b = 0;
 
             for (int dy = 0; dy < 2; dy++) {
-                int y = (dy == 0) ? sy0 : sy1;
-                const int16_t *row = &feat_buf[(size_t)y * (size_t)SW];
-                const int16_t *row_dn = (y + 1 < SH) ? &feat_buf[(size_t)(y + 1) * (size_t)SW] : NULL;
-                const int16_t *row_up = (y > 0) ? &feat_buf[(size_t)(y - 1) * (size_t)SW] : NULL;
+                const int16_t *row = (dy == 0) ? row0 : row1;
+                const int16_t *row_dn = (dy == 0) ? row1 : row_d1;
+                const int16_t *row_up = (dy == 0) ? row_u0 : row0;
 
                 for (int dx = 0; dx < 2; dx++) {
                     int x = sx0 + dx;
@@ -574,8 +627,8 @@ static int cmd_pip(const char *pack_path, const char *pts_path, const char *out_
         return 2;
     }
 
-    const GisVertex *pts = (const GisVertex *)(pts_raw + sizeof(PtsHeader));
-    int32_t *out_ids = (int32_t *)malloc((size_t)ph.n_points * sizeof(int32_t));
+    const GisVertex * __restrict pts = (const GisVertex *)(pts_raw + sizeof(PtsHeader));
+    int32_t * __restrict out_ids = (int32_t *)malloc((size_t)ph.n_points * sizeof(int32_t));
     if (!out_ids) {
         fprintf(stderr, "error: out of memory allocating output IDs\n");
         free(pts_raw);
@@ -584,9 +637,9 @@ static int cmd_pip(const char *pack_path, const char *pts_path, const char *out_
     }
 
     const uint32_t n_feats = pack.hdr.n_features;
-    const GisFeature *feats = pack.features;
-    const GisRing *rings = pack.rings;
-    const GisVertex *verts = pack.vertices;
+    const GisFeature * __restrict feats = pack.features;
+    const GisRing * __restrict rings = pack.rings;
+    const GisVertex * __restrict verts = pack.vertices;
     uint32_t matched = 0;
 
     for (uint32_t p = 0; p < ph.n_points; p++) {
@@ -605,7 +658,7 @@ static int cmd_pip(const char *pack_path, const char *pts_path, const char *out_
                 const GisRing *ring = &rings[ri];
                 const uint32_t vc = ring->vert_count;
                 if (vc < 3) continue;
-                const GisVertex *rv = &verts[ring->vert_start];
+                const GisVertex * __restrict rv = &verts[ring->vert_start];
                 float x0 = rv[vc - 1].lon;
                 float y0 = rv[vc - 1].lat;
                 for (uint32_t vi = 0; vi < vc; vi++) {
