@@ -12,11 +12,27 @@ ROOT = Path(__file__).resolve().parent.parent
 SILICON_BIN = ROOT / "build" / "silicon_gis"
 DATA_DIR = ROOT / "data"
 
-# Generic macOS local path pattern (zero hardcoded personal tokens)
-PATH_LEAK_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+")
+# Generic local path & personal email leak pattern (zero hardcoded personal tokens)
+PATH_LEAK_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|@gmail\.com")
 MOV_SP_RE = re.compile(r"\bmov\s+x\d+,\s*sp\b", re.IGNORECASE)
 
-TEXT_SUFFIXES = {".py", ".c", ".h", ".sh", ".md", ".toml", ".json", ".txt", ".yml", ".yaml"}
+TEXT_SUFFIXES = {
+    ".py",
+    ".c",
+    ".h",
+    ".m",
+    ".mm",
+    ".metal",
+    ".cpp",
+    ".hpp",
+    ".sh",
+    ".md",
+    ".toml",
+    ".json",
+    ".txt",
+    ".yml",
+    ".yaml",
+}
 SKIP_DIRS = {".git", ".venv", "build", "__pycache__", ".pytest_cache", ".ruff_cache"}
 
 

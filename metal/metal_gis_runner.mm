@@ -13,7 +13,7 @@
  *   ./build/metal_gis pip <pack.bin> <points.bin> <out_ids.bin> [--bench]
  *
  * Compile:
- *   clang++ -O3 -std=c++17 -fobjc-arc -framework Metal -framework Foundation \
+ *   clang++ -O3 -mcpu=native -std=c++17 -fobjc-arc -framework Metal -framework Foundation \
  *       metal/metal_gis_runner.mm -o build/metal_gis
  */
 
@@ -411,7 +411,6 @@ static NSString* resolve_metal_shader_source(std::string* out_path) {
         }
     }
     candidates.push_back("metal/gis_metal.metal");
-    candidates.push_back("/Users/ratna/bd-gis-silicon/metal/gis_metal.metal");
 
     for (const auto& cand : candidates) {
         NSString* nsPath = [NSString stringWithUTF8String:cand.c_str()];

@@ -5,14 +5,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/ARM64%2BNEON-16.24_KiB_(131_NEON_opcodes%2C_0_libc)-0F6B5E?style=for-the-badge" alt="16.24 KiB ARM64+NEON">
+  <img src="https://img.shields.io/badge/ARM64%2BNEON-16.24_KiB_(138_NEON_opcodes%2C_0_libc)-0F6B5E?style=for-the-badge" alt="16.24 KiB ARM64+NEON">
   <img src="https://img.shields.io/badge/vs_1T_clang_-O3-1.46x%E2%80%933.40x_faster_(100%25_0--diff)-C78B2B?style=for-the-badge" alt="1.46x-3.40x faster than clang -O3">
   <img src="https://img.shields.io/badge/10--Core_%2F_Metal_GPU-4.24_ms_PIP_%7C_1.90%E2%80%934.29_ms_hot_render-38BDF8?style=for-the-badge" alt="Sub-10ms 10-Core and Metal GPU">
   <img src="https://img.shields.io/badge/vs_GeoPandas-45x%E2%80%93108x_(1T)_%7C_202x_(10T)_%7C_380x_(GPU)-34D399?style=for-the-badge" alt="Up to 380x faster than GeoPandas">
   <img src="https://img.shields.io/badge/license-MIT-5F594F?style=for-the-badge" alt="MIT License">
 </p>
 
-**Sub-10 ms Bangladesh administrative cartography (`1600×2000`, `2×2` supersampled anti-aliasing) and `100,000`-point spatial joins on Apple Silicon — featuring a `16,632-byte` (`16.24 KiB`) zero-compiler, zero-`libc` raw ARM64+NEON executable (`131` hand-encoded 128-bit NEON opcodes) that beats single-core `clang -O3 -mcpu=native` by `1.46×–3.40×` across all 5 workloads, plus 10-core CPU (`build/c_gis_mt`) and Apple M5 Metal GPU (`build/metal_gis`) engines verified `100.000000%` byte-for-byte identical (`0` diff across 3.2M pixels and 200k spatial joins).**
+**Sub-10 ms Bangladesh administrative cartography (`1600×2000`, `2×2` supersampled anti-aliasing) and `100,000`-point spatial joins on Apple Silicon — featuring a `16,632-byte` (`16.24 KiB`) zero-compiler, zero-`libc` raw ARM64+NEON executable (`138` hand-encoded 128-bit NEON opcodes) that beats single-core `clang -O3 -mcpu=native` by `1.46×–3.40×` across all 5 workloads, plus 10-core CPU (`build/c_gis_mt`) and Apple M5 Metal GPU (`build/metal_gis`) engines verified `100.000000%` byte-for-byte identical (`0` diff across 3.2M pixels and 200k spatial joins).**
 
 Built for **BDPolicyLab (BPL)** spatial briefs across Bangladesh's **64 districts (`36,053` vertices)**, **544 upazilas (`76,976` vertices)**, and **5,160 unions (`3,101,612` vertices)**:
 - **Single-Core Raw ARM64 + 128-bit NEON (`16.24 KiB`, zero compiler/libc):** renders 64 districts in **`9.35 ms`** (`45.3×` vs GeoPandas, **`1.64×` vs 1T `clang -O3`**), renders **3.10 million union vertices in `15.12 ms`** (`107.8×` vs GeoPandas, **`2.31×` vs 1T `clang -O3`**), and runs 100k GPS Point-in-Polygon across 544 upazilas in **`18.08 ms`** (**`3.40×` vs 1T `clang -O3`**, `51×` less RAM than Shapely).
@@ -60,7 +60,7 @@ Benchmarked on **Apple M5 (10-core CPU, 24 GiB unified memory, macOS 27.3.1, arm
 </p>
 
 ### Why Raw ARM64+NEON (`16.24 KiB`) Beats Single-Core `clang -O3` by `1.46×–3.40×`
-Both `build/silicon_gis` and `build/c_gis` execute the exact same `BDGIS001` projection, active-edge scanline rasterizer, fixed-point `/256` 2×2 SSAA border resolve, and even-odd ray-casting algorithm (`100.000000%` byte-for-byte `0`-diff parity on all 3.2M pixels and 200k PIP points). Hand-encoded 128-bit NEON SIMD (`131` NEON instructions in `silicon/kernel_gis.py`) outperforms Clang's scalar auto-vectorization on five hotspots:
+Both `build/silicon_gis` and `build/c_gis` execute the exact same `BDGIS001` projection, active-edge scanline rasterizer, fixed-point `/256` 2×2 SSAA border resolve, and even-odd ray-casting algorithm (`100.000000%` byte-for-byte `0`-diff parity on all 3.2M pixels and 200k PIP points). Hand-encoded 128-bit NEON SIMD (`138` NEON instructions in `silicon/kernel_gis.py`) outperforms Clang's scalar auto-vectorization on five hotspots:
 1. **128-bit NEON `feat_buf` init & scanline span fills:** `movi.16b` + 4×-unrolled `stp q0, q0, [ptr], #32` (64 subpixels/iter init, 16 subpixels/instruction span fill).
 2. **Dual `2D` NEON FP64 Web Mercator projection + `c0 == c1` edge culling:** `ld2.4s` + `fcvtl`/`fcvtl2` + interleaved `fmla.2d`/`fmls.2d` Horner chains into L2-resident per-feature scratch (eliminating a 24.8 MB allocation on ADM4).
 3. **8-pixel 128-bit NEON ocean & solid-interior 2×2 SSAA fast-path:** loads 16×2 subpixels via `ldp q0, q1` + `ldp q2, q3`, blasting precomputed 24-byte ocean/interior RGB runs in 2 stores (`stur q` + `stur d`) and skipping >95% of scalar edge-blending calls.
@@ -79,8 +79,8 @@ Both `build/silicon_gis` and `build/c_gis` execute the exact same `BDGIS001` pro
 $ nm -u build/silicon_gis
 build/silicon_gis: no symbols
 
-$ otool -tvj build/silicon_gis | grep -cE "stp\tq|ldp\tq|ldr\tq|stur\tq|movi\.16b|dup\.8h|ld2\.4s|st2\.2d|fcvtl|fmla\.2d|fmls\.2d|fcmge\.4s|fcmgt\.4s|ext\.16b|and\.16b|eor\.16b|orr\.16b"
-131
+$ otool -tvj build/silicon_gis | grep -cE "\.(16b|8h|4s|2d)|fcvtl|[[:space:]]q[0-9]"
+138
 
 $ codesign -vvv build/silicon_gis
 build/silicon_gis: valid on disk
@@ -105,7 +105,7 @@ PYTHONPATH=. python3 silicon/kernel_gis.py
 # 3. Compile 10-core C -O3 & Apple Silicon Metal GPU engines
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/gis_bench.c -lm -o build/c_gis
 clang -O3 -mcpu=native -Wall -Wextra -Werror -pthread baselines/c/gis_bench_mt.c -lm -o build/c_gis_mt
-clang++ -O3 -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Metal -framework Foundation \
+clang++ -O3 -mcpu=native -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Metal -framework Foundation \
   metal/metal_gis_runner.mm -o build/metal_gis
 
 # 4. Run 100k spatial join (~4.2 ms on 10-core CPU, ~2.4 ms hot on Metal GPU)
@@ -126,7 +126,7 @@ bd-gis-silicon/
 │   ├── arm64.py               # Pure-stdlib 32-bit ARM64 + 128-bit NEON instruction encoder
 │   ├── macho.py               # Minimal Apple Silicon Mach-O + inline SHA-256 CS_CodeDirectory
 │   ├── runtime_helpers.py     # Direct XNU svc #0x80 file/mmap/write/exit subroutines
-│   └── kernel_gis.py          # Emits 16.24 KiB build/silicon_gis (131 NEON opcodes)
+│   └── kernel_gis.py          # Emits 16.24 KiB build/silicon_gis (138 NEON opcodes)
 ├── metal/
 │   ├── gis_metal.metal        # 3 Metal GPU shaders (project_verts, ssaa_resolve, pip_100k)
 │   └── metal_gis_runner.mm    # Zero-copy Unified Memory Metal GPU host + --bench runner

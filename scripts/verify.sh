@@ -17,9 +17,12 @@ import re
 from pathlib import Path
 
 root = Path(".")
-pat = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+")
+pat = re.compile(r"/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+|@gmail\.com")
 skip = {".git", ".venv", "build", "__pycache__", ".pytest_cache", ".ruff_cache"}
-exts = {".py", ".c", ".h", ".sh", ".md", ".toml", ".json", ".txt", ".yml", ".yaml"}
+exts = {
+    ".py", ".c", ".h", ".m", ".mm", ".metal", ".cpp", ".hpp",
+    ".sh", ".md", ".toml", ".json", ".txt", ".yml", ".yaml",
+}
 leaks = []
 for p in sorted(root.rglob("*")):
     if not p.is_file():
@@ -49,7 +52,7 @@ echo "[4/6] Compiling matched C -O3 (1T + 10T) and Metal GPU engines..."
 command -v clang >/dev/null 2>&1 || { echo "FAIL: clang not installed" >&2; exit 1; }
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/gis_bench.c -lm -o build/c_gis
 clang -O3 -mcpu=native -Wall -Wextra -Werror -pthread baselines/c/gis_bench_mt.c -lm -o build/c_gis_mt
-clang++ -O3 -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Metal -framework Foundation metal/metal_gis_runner.mm -o build/metal_gis
+clang++ -O3 -mcpu=native -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Metal -framework Foundation metal/metal_gis_runner.mm -o build/metal_gis
 echo "PASS: build/c_gis ($(wc -c < build/c_gis | tr -d ' ') B), build/c_gis_mt ($(wc -c < build/c_gis_mt | tr -d ' ') B), build/metal_gis ($(wc -c < build/metal_gis | tr -d ' ') B)"
 
 echo "[5/6] Running ruff lint checks..."
@@ -64,12 +67,14 @@ fi
 echo "PASS: ruff check"
 
 echo "[6/6] Running pytest + SHA-256 manifest verification..."
-if command -v pytest >/dev/null 2>&1; then
-  pytest -q
+if python3 -c "import pytest, numpy" >/dev/null 2>&1; then
+  python3 -m pytest -q
 elif command -v uv >/dev/null 2>&1; then
   uv run --with pytest,numpy pytest -q
+elif command -v pytest >/dev/null 2>&1; then
+  pytest -q
 else
-  echo "FAIL: pytest (or uv) is required" >&2
+  echo "FAIL: pytest with numpy (or uv) is required" >&2
   exit 1
 fi
 echo "PASS: all 6 local CI gates succeeded"

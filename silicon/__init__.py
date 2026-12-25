@@ -1,1 +1,1 @@
-"""Pure raw ARM64 machine-code Stata reghdfe emitter (stdlib only, zero compiler/libc)."""
+"""Pure raw ARM64 + 128-bit NEON GIS cartography & spatial join emitter (stdlib only, zero compiler/libc)."""
